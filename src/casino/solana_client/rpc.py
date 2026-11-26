@@ -232,6 +232,27 @@ class SolanaRpcGateway:
         response = await self.client.get_balance(Pubkey.from_string(address))
         return int(response.value)
 
+    async def get_balances(self, addresses: list[str]) -> dict[str, int]:
+        balances: dict[str, int] = {}
+        for offset in range(0, len(addresses), 100):
+            chunk = addresses[offset : offset + 100]
+            if not chunk:
+                continue
+            response = await self.client.get_multiple_accounts(
+                [Pubkey.from_string(address) for address in chunk],
+                commitment=Confirmed,
+            )
+            values = getattr(response, "value", None) or []
+            for address, account in zip(chunk, values, strict=False):
+                if account is None:
+                    balances[address] = 0
+                    continue
+                lamports = getattr(account, "lamports", 0)
+                balances[address] = int(lamports or 0)
+            for address in chunk:
+                balances.setdefault(address, 0)
+        return balances
+
     async def get_latest_blockhash(self) -> Hash:
         response = await self.client.get_latest_blockhash()
         return response.value.blockhash

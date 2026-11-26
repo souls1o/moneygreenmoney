@@ -90,6 +90,15 @@ class SolanaDepositParser:
             raise IncompleteDepositTransaction(signature)
         return None
 
+    def looks_incomplete(self, payload: dict[str, Any]) -> bool:
+        payload = _unwrap_payload(payload)
+        meta = _meta(payload)
+        if meta.get("err"):
+            return False
+        pre = _int_list(meta.get("preBalances") or meta.get("pre_balances"))
+        post = _int_list(meta.get("postBalances") or meta.get("post_balances"))
+        return not pre or not post
+
     def balance_delta(self, payload: dict[str, Any], address: str) -> int | None:
         payload = _unwrap_payload(payload)
         meta = _meta(payload)

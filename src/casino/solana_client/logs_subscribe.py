@@ -60,19 +60,23 @@ def _parse_transaction_notification(params: dict[str, Any], subscription: int) -
     )
 
 
+HELIUS_ACCOUNT_INCLUDE_LIMIT = 50_000
+
+
 def logs_subscribe_params(address: str, commitment: str) -> list[object]:
     return [{"mentions": [address]}, {"commitment": commitment}]
 
 
-def transaction_subscribe_params(address: str, commitment: str) -> list[object]:
+def transaction_subscribe_params(addresses: list[str] | str, commitment: str) -> list[object]:
+    included = [addresses] if isinstance(addresses, str) else list(addresses)
     return [
-        {"vote": False, "failed": False, "accountInclude": [address]},
+        {"vote": False, "failed": False, "accountInclude": included},
         {
             "commitment": commitment,
             "encoding": "jsonParsed",
             "transactionDetails": "full",
             "showRewards": False,
-            "maxSupportedTransactionVersion": 0,
+            "maxSupportedTransactionVersion": 1,
         },
     ]
 

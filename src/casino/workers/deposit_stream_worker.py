@@ -14,21 +14,22 @@ from casino.services.deposit_service import (
     DepositWatchTarget,
 )
 from casino.solana_client.logs_subscribe import (
+    HELIUS_ACCOUNT_INCLUDE_LIMIT,
     LogNotification,
     logs_subscribe_params,
     parse_logs_notification,
     subscription_id,
+    transaction_subscribe_params,
 )
 
 MAX_LOG_SUBSCRIPTIONS = 1_000
 SUBSCRIBE_REFRESH_SECONDS = 10.0
-# Confirmed notifications + confirmed getTransaction. Retry ~4s then a slow follow-up.
-INGEST_RETRY_DELAYS = (0.2, 0.3, 0.4, 0.5, 0.7, 1.0, 1.5)
-SLOW_RETRY_DELAYS = (3.0, 8.0, 15.0, 30.0)
+INGEST_RETRY_DELAYS = (0.15, 0.25, 0.4, 0.6, 0.9, 1.2)
+SLOW_RETRY_DELAYS = (2.0, 5.0, 10.0, 20.0)
 
 
 class DepositStreamWorker:
-    """One logsSubscribe per deposit address. Credit that signature only."""
+    """Credit from Helius transactionSubscribe payloads for every deposit address."""
 
     def __init__(
         self,
@@ -43,6 +44,9 @@ class DepositStreamWorker:
         self._targets: dict[str, DepositWatchTarget] = {}
         self._sub_by_address: dict[str, int] = {}
         self._address_by_sub: dict[int, str] = {}
+        self._helius_sub_ids: set[int] = set()
+        self._helius_addresses: tuple[str, ...] = ()
+        self._helius_enabled = True
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._jobs: set[asyncio.Task[None]] = set()
         self._req_id = 0
@@ -69,15 +73,31 @@ class DepositStreamWorker:
     async def handle_notification(self, notification: LogNotification) -> None:
         if notification.err is not None:
             return
+        targets = self._targets_for_notification(notification)
+        if not targets:
+            return
+        pending: list[DepositWatchTarget] = []
+        for target in targets:
+            if await self._ingest(notification, target):
+                continue
+            pending.append(target)
+        for target in pending:
+            self._spawn(self._retry_ingest(notification, target))
+
+    def _targets_for_notification(self, notification: LogNotification) -> list[DepositWatchTarget]:
+        if notification.payload is not None:
+            matched = self._deposits.targets_with_incoming(
+                notification.payload,
+                list(self._targets.values()),
+                notification.signature,
+            )
+            if matched:
+                return matched
         address = self._address_by_sub.get(notification.subscription)
         if not address:
-            return
+            return []
         target = self._targets.get(address)
-        if target is None:
-            return
-        if await self._ingest(notification, target):
-            return
-        self._spawn(self._retry_ingest(notification, target))
+        return [target] if target is not None else []
 
     async def _ingest(self, notification: LogNotification, target: DepositWatchTarget) -> bool:
         last_error: Exception | None = None
@@ -136,6 +156,9 @@ class DepositStreamWorker:
             self._ws = ws
             self._sub_by_address.clear()
             self._address_by_sub.clear()
+            self._helius_sub_ids.clear()
+            self._helius_addresses = ()
+            self._helius_enabled = True
             self._pending.clear()
             self._req_id = 0
             self._logger.info("deposit_stream_connected", url=_redact_ws_url(url))
@@ -195,24 +218,71 @@ class DepositStreamWorker:
         targets = await self._deposits.watch_targets()
         house = [target for target in targets if target.is_house]
         users = [target for target in targets if not target.is_house]
-        selected = (house + users)[:MAX_LOG_SUBSCRIPTIONS]
-        wanted = {target.address: target for target in selected}
-        self._targets = wanted
+        selected = house + users
+        self._targets = {target.address: target for target in selected}
+        if self._helius_enabled and await self._sync_helius([target.address for target in selected]):
+            await self._clear_log_subscriptions()
+            return
+        self._helius_enabled = False
+        await self._clear_helius_subscriptions()
+        await self._sync_logs(selected)
+
+    async def _sync_helius(self, addresses: list[str]) -> bool:
+        wanted = tuple(addresses)
+        if wanted == self._helius_addresses and self._helius_sub_ids:
+            return True
+        await self._clear_helius_subscriptions()
+        if not wanted:
+            self._helius_addresses = ()
+            return True
+        chunks = [
+            wanted[index : index + HELIUS_ACCOUNT_INCLUDE_LIMIT]
+            for index in range(0, len(wanted), HELIUS_ACCOUNT_INCLUDE_LIMIT)
+        ]
+        commitment = str(getattr(self._settings, "solana_commitment", None) or "confirmed")
+        subscribed: list[int] = []
+        try:
+            for chunk in chunks:
+                result = await self._rpc(
+                    "transactionSubscribe",
+                    transaction_subscribe_params(list(chunk), commitment),
+                )
+                sub_id = subscription_id(result)
+                subscribed.append(sub_id)
+                self._helius_sub_ids.add(sub_id)
+            self._helius_addresses = wanted
+            self._logger.info(
+                "deposit_stream_helius_subscribed",
+                addresses=len(wanted),
+                subscriptions=len(subscribed),
+                commitment=commitment,
+            )
+            return True
+        except Exception as exc:
+            for sub_id in subscribed:
+                await self._unsubscribe_helius(sub_id)
+            self._logger.warning("deposit_stream_helius_subscribe_failed", error=str(exc))
+            return False
+
+    async def _sync_logs(self, selected: list[DepositWatchTarget]) -> None:
+        watching = selected[:MAX_LOG_SUBSCRIPTIONS]
+        wanted = {target.address: target for target in watching}
+        self._targets = {target.address: target for target in selected}
         for address in list(self._sub_by_address):
             if address not in wanted:
-                await self._unsubscribe(address)
-        for target in selected:
+                await self._unsubscribe_logs(address)
+        for target in watching:
             if target.address not in self._sub_by_address:
-                await self._subscribe(target.address)
-        if len(targets) > MAX_LOG_SUBSCRIPTIONS:
+                await self._subscribe_logs(target.address)
+        if len(selected) > MAX_LOG_SUBSCRIPTIONS:
             self._logger.warning(
                 "deposit_stream_subscription_cap",
-                watching=len(wanted),
-                total=len(targets),
+                watching=len(watching),
+                total=len(selected),
                 cap=MAX_LOG_SUBSCRIPTIONS,
             )
 
-    async def _subscribe(self, address: str) -> None:
+    async def _subscribe_logs(self, address: str) -> None:
         try:
             result = await self._rpc("logsSubscribe", logs_subscribe_params(address, "confirmed"))
             sub_id = subscription_id(result)
@@ -223,7 +293,7 @@ class DepositStreamWorker:
         self._address_by_sub[sub_id] = address
         self._logger.info("deposit_stream_subscribed", address=address, subscription=sub_id)
 
-    async def _unsubscribe(self, address: str) -> None:
+    async def _unsubscribe_logs(self, address: str) -> None:
         sub_id = self._sub_by_address.pop(address, None)
         if sub_id is None:
             return
@@ -232,6 +302,22 @@ class DepositStreamWorker:
             await self._rpc("logsUnsubscribe", [sub_id])
         except Exception:
             self._logger.warning("deposit_stream_unsubscribe_failed", address=address)
+
+    async def _clear_log_subscriptions(self) -> None:
+        for address in list(self._sub_by_address):
+            await self._unsubscribe_logs(address)
+
+    async def _clear_helius_subscriptions(self) -> None:
+        for sub_id in list(self._helius_sub_ids):
+            await self._unsubscribe_helius(sub_id)
+        self._helius_addresses = ()
+
+    async def _unsubscribe_helius(self, sub_id: int) -> None:
+        self._helius_sub_ids.discard(sub_id)
+        try:
+            await self._rpc("transactionUnsubscribe", [sub_id])
+        except Exception:
+            self._logger.warning("deposit_stream_helius_unsubscribe_failed", subscription=sub_id)
 
     async def _rpc(self, method: str, params: list[object]) -> Any:
         if self._ws is None:

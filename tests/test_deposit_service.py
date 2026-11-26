@@ -4,8 +4,10 @@ import asyncio
 
 import pytest
 
-from casino.domain.enums import LedgerEntryType
-from casino.domain.records import UserRecord
+from decimal import Decimal
+
+from casino.domain.enums import LedgerEntryType, TransactionStatus, TransactionType
+from casino.domain.records import TransactionRecord, UserRecord
 from casino.errors import AlreadyProcessedError
 from casino.services.balance_service import BalanceService
 from casino.services.deposit_service import (
@@ -313,6 +315,39 @@ async def test_ingest_credits_from_websocket_payload_without_rpc() -> None:
 
 
 @pytest.mark.asyncio
+async def test_ingest_skips_rpc_when_websocket_payload_is_not_incoming() -> None:
+    service, users_repo, _house, _ledger, rpc, clock = _service()
+    user = UserRecord(
+        discord_id="1",
+        deposit_memo="BBTEST",
+        deposit_address="Player111111111111111111111111111111111111",
+        created_at=clock.now(),
+        updated_at=clock.now(),
+    )
+    users_repo.users["1"] = user
+    payload = {
+        "transaction": {
+            "message": {"accountKeys": [user.deposit_address, "Super1111111111111111111111111111111111111"]}
+        },
+        "meta": {"err": None, "preBalances": [1_250_000, 1_000_000], "postBalances": [0, 2_250_000]},
+    }
+
+    async def get_parsed_transaction(_signature: str, **_kwargs):
+        raise AssertionError("complete websocket payload should not fetch the transaction")
+
+    service._parser = SolanaDepositParser()
+    service._rpc.get_parsed_transaction = get_parsed_transaction  # type: ignore[method-assign]
+    credited = await service.ingest_signature(
+        "sig-sweep",
+        DepositWatchTarget(address=user.deposit_address or "", user_id="1"),
+        payload=payload,
+    )
+    assert credited is None
+    await asyncio.gather(*list(service._sweep_tasks), return_exceptions=True)
+    assert rpc.swept == []
+
+
+@pytest.mark.asyncio
 async def test_ingest_does_not_sweep_uncredited_outgoing_signatures() -> None:
     service, users_repo, _house, _ledger, rpc, clock = _service()
     user = UserRecord(
@@ -342,6 +377,57 @@ async def test_ingest_does_not_sweep_uncredited_outgoing_signatures() -> None:
         DepositWatchTarget(address=user.deposit_address or "", user_id="1"),
     )
     assert credited is None
+    await asyncio.gather(*list(service._sweep_tasks), return_exceptions=True)
+    assert rpc.swept == []
+
+
+@pytest.mark.asyncio
+async def test_ingest_does_not_sweep_when_signature_is_not_a_deposit() -> None:
+    service, users_repo, _house, _ledger, rpc, clock = _service()
+    user = UserRecord(
+        discord_id="1",
+        deposit_memo="BBTEST",
+        deposit_address="Player111111111111111111111111111111111111",
+        created_at=clock.now(),
+        updated_at=clock.now(),
+    )
+    users_repo.users["1"] = user
+    await service._transactions.insert(
+        TransactionRecord(
+            transaction_id="tx-wd",
+            type=TransactionType.WITHDRAWAL,
+            status=TransactionStatus.CONFIRMED,
+            amount_lamports=1,
+            amount_usd=Decimal("0"),
+            user_id="1",
+            solana_tx_signature="sig-not-deposit",
+        )
+    )
+    credited = await service.ingest_signature(
+        "sig-not-deposit",
+        DepositWatchTarget(address=user.deposit_address or "", user_id="1"),
+    )
+    assert credited is None
+    await asyncio.gather(*list(service._sweep_tasks), return_exceptions=True)
+    assert rpc.swept == []
+
+
+@pytest.mark.asyncio
+async def test_ingest_does_not_sweep_while_transaction_is_pending() -> None:
+    service, users_repo, _house, _ledger, rpc, clock = _service()
+    user = UserRecord(
+        discord_id="1",
+        deposit_memo="BBTEST",
+        deposit_address="Player111111111111111111111111111111111111",
+        created_at=clock.now(),
+        updated_at=clock.now(),
+    )
+    users_repo.users["1"] = user
+    with pytest.raises(DepositTransactionPendingError):
+        await service.ingest_signature(
+            "sig-missing",
+            DepositWatchTarget(address=user.deposit_address or "", user_id="1"),
+        )
     await asyncio.gather(*list(service._sweep_tasks), return_exceptions=True)
     assert rpc.swept == []
 

@@ -109,9 +109,14 @@ class DepositService:
     ) -> UserRecord | None:
         existing = await self._transactions.find_by_signature(signature)
         if existing is not None:
-            self._schedule_sweep(target)
+            if self._is_player_deposit_record(existing, target):
+                self._schedule_sweep(target)
             return None
-        parsed = self._parse_incoming_payload(payload, signature, target.address) if payload else None
+        parsed = None
+        if payload is not None:
+            parsed = self._parse_incoming_payload(payload, signature, target.address)
+            if parsed is None and not self._payload_needs_rpc(payload, target.address):
+                return None
         if parsed is None:
             try:
                 parsed = await self._incoming_or_pending(signature, target.address)
@@ -387,6 +392,48 @@ class DepositService:
                 return credited
         return await self.recover_swept_deposit(target)
 
+    def targets_with_incoming(
+        self,
+        payload: dict | None,
+        targets: list[DepositWatchTarget],
+        signature: str,
+    ) -> list[DepositWatchTarget]:
+        if not isinstance(payload, dict):
+            return []
+        matched: list[DepositWatchTarget] = []
+        for target in targets:
+            parsed = self._parse_incoming_payload(payload, signature, target.address)
+            if parsed is not None:
+                matched.append(target)
+                continue
+            if self._payload_needs_rpc(payload, target.address):
+                matched.append(target)
+        return matched
+
+    def _payload_needs_rpc(self, payload: dict, destination: str) -> bool:
+        try:
+            self._parser.parse(payload, destination=destination, signature="")
+        except IncompleteDepositTransaction:
+            return True
+        except Exception:
+            return True
+        delta_fn = getattr(self._parser, "balance_delta", None)
+        if delta_fn is None:
+            return True
+        try:
+            delta = delta_fn(payload, destination)
+        except Exception:
+            return True
+        if delta is not None:
+            return False
+        looks_incomplete = getattr(self._parser, "looks_incomplete", None)
+        if looks_incomplete is None:
+            return True
+        try:
+            return bool(looks_incomplete(payload))
+        except Exception:
+            return True
+
     def _parse_incoming_payload(
         self, payload: dict | None, signature: str, destination: str
     ) -> ParsedIncomingTransfer | None:
@@ -446,6 +493,13 @@ class DepositService:
             if payload is not None:
                 return payload
         return None
+
+    def _is_player_deposit_record(self, existing, target: DepositWatchTarget) -> bool:
+        if target.is_house or getattr(existing, "type", None) is not TransactionType.DEPOSIT:
+            return False
+        if target.user_id and existing.user_id not in {None, target.user_id}:
+            return False
+        return True
 
     def _is_internal_transfer(self, parsed: ParsedIncomingTransfer) -> bool:
         source = (parsed.source or "").strip()

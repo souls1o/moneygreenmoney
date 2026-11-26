@@ -190,3 +190,29 @@ class TestSolanaDepositParser:
         assert parsed.lamports == 3_000_000
         assert parsed.source == "Sender111111111111111111111111111111111111"
 
+    def test_parses_helius_transaction_subscribe_envelope(self) -> None:
+        parser = SolanaDepositParser()
+        destination = "Dest11111111111111111111111111111111111111"
+        payload = {
+            "signature": "sig-helius",
+            "transaction": {
+                "transaction": {
+                    "message": {
+                        "accountKeys": [
+                            {"pubkey": "Sender111111111111111111111111111111111111"},
+                            {"pubkey": destination},
+                        ],
+                        "instructions": [],
+                    }
+                },
+                "meta": {
+                    "err": None,
+                    "preBalances": [5_000_000, 890_880],
+                    "postBalances": [3_750_000, 2_140_880],
+                },
+            },
+        }
+        parsed = parser.parse(payload, destination=destination, signature="sig-helius")
+        assert parsed is not None
+        assert parsed.lamports == 1_250_000
+

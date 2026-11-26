@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     game_ttl_seconds: int = Field(default=300, ge=30)
     auto_flip_after_seconds: int = Field(default=3600, ge=30)
     table_idle_delete_seconds: int = Field(default=300, ge=30)
-    deposit_poll_interval_seconds: int = Field(default=5, ge=2)
+    deposit_poll_interval_seconds: int = Field(default=2, ge=2)
     deposit_wallets_per_tick: int = Field(default=40, ge=1, le=80)
     deposit_rpc_gap_seconds: float = Field(default=0, ge=0, le=2)
     expiry_poll_interval_seconds: int = Field(default=20, ge=5)
