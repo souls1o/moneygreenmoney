@@ -18,6 +18,7 @@ from casino.discord_bot.presentation.modals import (
     LimboBetModal,
     MinesBetModal,
     TowerBetModal,
+    RocketBetModal,
     TargetPickModal,
     TicketCloseModal,
     TicketCreateModal,
@@ -66,6 +67,7 @@ class ComponentRouterCog(commands.Cog):
                 "bh:",
                 "mn:",
                 "tw:",
+                "rk:",
             )
         )
         if not handled:
@@ -152,6 +154,16 @@ class ComponentRouterCog(commands.Cog):
             elif (game_id := self._ids.parse_tower_bet(custom_id)):
                 await interaction.response.send_modal(
                     TowerBetModal(self._container, self._embeds, self._errors, game_id)
+                )
+            elif (target := self._ids.parse_rocket_stage(custom_id)):
+                await self._on_rocket_stage(interaction, target.game_id, target.tile)
+            elif (game_id := self._ids.parse_rocket_cashout(custom_id)):
+                await self._on_rocket_cashout(interaction, game_id)
+            elif (game_id := self._ids.parse_rocket_new(custom_id)):
+                await self._on_rocket_new(interaction, game_id)
+            elif (game_id := self._ids.parse_rocket_bet(custom_id)):
+                await interaction.response.send_modal(
+                    RocketBetModal(self._container, self._embeds, self._errors, game_id)
                 )
             elif (target := self._ids.parse_blackjack(custom_id)):
                 await self._on_blackjack(interaction, target.game_id, target.action)
@@ -446,6 +458,24 @@ class ComponentRouterCog(commands.Cog):
     async def _on_tower_new(self, interaction: discord.Interaction, game_id: str) -> None:
         with LogContext.bind(userId=str(interaction.user.id), gameId=game_id):
             await self._tables().handle_tower_redeal(
+                game_id, str(interaction.user.id), interaction=interaction
+            )
+
+    async def _on_rocket_stage(self, interaction: discord.Interaction, game_id: str, stage: int) -> None:
+        with LogContext.bind(userId=str(interaction.user.id), gameId=game_id):
+            await self._tables().handle_rocket_advance(
+                game_id, str(interaction.user.id), stage, interaction=interaction
+            )
+
+    async def _on_rocket_cashout(self, interaction: discord.Interaction, game_id: str) -> None:
+        with LogContext.bind(userId=str(interaction.user.id), gameId=game_id):
+            await self._tables().handle_rocket_cashout(
+                game_id, str(interaction.user.id), interaction=interaction
+            )
+
+    async def _on_rocket_new(self, interaction: discord.Interaction, game_id: str) -> None:
+        with LogContext.bind(userId=str(interaction.user.id), gameId=game_id):
+            await self._tables().handle_rocket_redeal(
                 game_id, str(interaction.user.id), interaction=interaction
             )
 

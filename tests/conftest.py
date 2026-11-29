@@ -91,6 +91,7 @@ class FixedRandomService:
         limbos: list | None = None,
         mines: list | None = None,
         tower: list | None = None,
+        rocket: int | None = None,
     ) -> None:
         self._side = side
         self._dice_pairs = dice_pairs
@@ -100,6 +101,7 @@ class FixedRandomService:
         self._limbos = limbos
         self._mines = mines
         self._tower = tower
+        self._rocket = rocket
         self._nonce_seq = 0
 
     def commit(self) -> FairCommitment:
@@ -158,6 +160,12 @@ class FixedRandomService:
 
         planted = tuple(self._tower or [1] * int(floors))
         return FairTower(digest="fixed-tower", mines=planted)
+
+    def resolve_rocket(self, server_seed: str, client_seed: str, nonce: int, difficulty: str):
+        from casino.utils.rng import FairRocket
+
+        danger = 0 if self._rocket is None else int(self._rocket)
+        return FairRocket(digest="fixed-rocket", danger=danger, samples=(danger,))
 
     def resolve_baccarat(self, server_seed: str, client_seed: str, nonce: int):
         from casino.domain.baccarat import deal_baccarat_from_cards

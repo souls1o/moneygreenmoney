@@ -44,6 +44,11 @@ from casino.domain.mines import (
     parse_mines_count,
 )
 from casino.domain.target import closest_winners, parse_target_pick
+from casino.domain.rocket import (
+    ROCKET_STAGES,
+    parse_rocket_difficulty,
+    rocket_payout_lamports,
+)
 from casino.domain.tower import (
     TOWER_FLOORS,
     parse_tower_difficulty,
@@ -127,6 +132,7 @@ class GameService:
         mines_count: int | str | None = None,
         baccarat_side: BaccaratSide | str | None = None,
         tower_difficulty: str | None = None,
+        rocket_difficulty: str | None = None,
     ) -> GameRecord:
         user = await self._user_service.get_or_create(player1_id)
         quote = await self._prices.get_quote()
@@ -142,6 +148,7 @@ class GameService:
             GameType.MINES,
             GameType.BACCARAT,
             GameType.TOWER,
+            GameType.ROCKET,
         }
         if game_type in vs_house_types:
             await self._require_vs_house_bet_cap(bet)
@@ -164,7 +171,10 @@ class GameService:
         parsed_tower = parse_tower_difficulty(tower_difficulty) if game_type is GameType.TOWER else ""
         if game_type is GameType.TOWER and not parsed_tower:
             raise GameError("Choose Easy, Medium, or Hard.")
-        if game_type not in {GameType.LIMBO, GameType.MINES, GameType.BACCARAT, GameType.TOWER}:
+        parsed_rocket = parse_rocket_difficulty(rocket_difficulty) if game_type is GameType.ROCKET else ""
+        if game_type is GameType.ROCKET and not parsed_rocket:
+            raise GameError("Choose Easy, Medium, Hard, or Expert.")
+        if game_type not in {GameType.LIMBO, GameType.MINES, GameType.BACCARAT, GameType.TOWER, GameType.ROCKET}:
             if target < 1 or target > 21:
                 raise GameError("First-to must be between 1 and 21.")
         first_to = target
@@ -233,6 +243,7 @@ class GameService:
                     baccarat_side=parsed_side,
                     tower_difficulty=parsed_tower,
                     tower_tiles=tower_tiles_for(parsed_tower) if parsed_tower else 0,
+                    rocket_difficulty=parsed_rocket,
                     created_at=now,
                 )
                 game.record_wager(player1_id, 0 if game_type is GameType.BACCARAT else bet.lamports)
@@ -265,6 +276,8 @@ class GameService:
                     game.auto_flip_at = None
                 if game_type is GameType.TOWER:
                     await self._start_tower(game, bet, usd_price, session=uow.session)
+                if game_type is GameType.ROCKET:
+                    await self._start_rocket(game, bet, usd_price, session=uow.session)
                 replaced = await self._games.replace(game, session=uow.session)
                 if not replaced:
                     raise GameError("The game could not be stored.")
@@ -1081,6 +1094,7 @@ class GameService:
             or game.is_mines()
             or game.is_baccarat()
             or game.is_tower()
+            or game.is_rocket()
         ):
             game.auto_flip_at = None
             return
@@ -2431,6 +2445,180 @@ class GameService:
             gameType=game.game_type.value,
             towerFloors=floors,
             towerHit=game.tower_hit,
+        )
+
+    async def rocket_advance(self, game_id: str, player_id: str, stage: int) -> GameRecord:
+        quote = await self._prices.get_quote(allow_stale=True)
+        usd_price = quote.sol_price("USD")
+        with LogContext.bind(userId=player_id, gameId=game_id):
+            async with self._uow.begin() as uow:
+                game = await self._require_active_rocket(game_id, player_id, session=uow.session)
+                target = int(stage)
+                current = int(game.rocket_steps)
+                if target != current or target < 0 or target >= ROCKET_STAGES:
+                    raise GameError("Advance the current rocket stage.")
+                danger = int(game.rocket_danger)
+                if target == danger:
+                    game.rocket_hit = danger
+                    await self._complete_rocket(game, usd_price, session=uow.session)
+                else:
+                    extra = self._rocket_profit_delta(
+                        game.bet_amount_lamports,
+                        game.rocket_difficulty,
+                        current,
+                        current + 1,
+                    )
+                    if extra > 0:
+                        try:
+                            _treasury, house_bet = await self._balances.debit_house_reserve(
+                                amount=SolAmount.from_lamports(extra),
+                                price_usd=usd_price,
+                                description=f"House rocket {game.game_id}",
+                                game_id=game.game_id,
+                                session=uow.session,
+                            )
+                        except InsufficientHouseReserveError as exc:
+                            raise GameError(
+                                "The house book does not have enough SOL for that stage."
+                            ) from exc
+                        game.ledger_ids.append(house_bet.entry_id)
+                        game.record_wager(
+                            HOUSE_USER_ID,
+                            game.wager_for(HOUSE_USER_ID).lamports + extra,
+                        )
+                    game.rocket_steps = current + 1
+                replaced = await self._games.replace(game, session=uow.session)
+                if not replaced:
+                    raise GameError("The rocket could not be updated due to a concurrent action.")
+            self._logger.info(
+                "rocket_advance",
+                stage=target,
+                steps=game.rocket_steps,
+                status=game.status.value,
+            )
+        return game
+
+    async def rocket_cashout(self, game_id: str, player_id: str) -> GameRecord:
+        quote = await self._prices.get_quote(allow_stale=True)
+        usd_price = quote.sol_price("USD")
+        with LogContext.bind(userId=player_id, gameId=game_id):
+            async with self._uow.begin() as uow:
+                game = await self._require_active_rocket(game_id, player_id, session=uow.session)
+                if game.rocket_steps <= 0:
+                    raise GameError("Clear at least one stage before cashing out.")
+                await self._complete_rocket(game, usd_price, session=uow.session)
+                replaced = await self._games.replace(game, session=uow.session)
+                if not replaced:
+                    raise GameError("The rocket could not be updated due to a concurrent action.")
+            self._logger.info("rocket_cashout", steps=game.rocket_steps)
+        return game
+
+    async def _require_active_rocket(self, game_id: str, player_id: str, *, session) -> GameRecord:
+        game = await self._games.find_by_id(game_id, session=session)
+        if game is None:
+            raise NotFoundError("That game was not found.")
+        if not game.is_rocket() or game.status is not GameStatus.ACTIVE:
+            raise GameError("This rocket round is not in play.")
+        if player_id != game.creator_id:
+            raise GameError("Only the player can fly this rocket.")
+        return game
+
+    def _rocket_profit_delta(
+        self, bet_lamports: int, difficulty: str, old_steps: int, new_steps: int
+    ) -> int:
+        old_profit = max(rocket_payout_lamports(bet_lamports, difficulty, old_steps) - bet_lamports, 0)
+        new_profit = max(rocket_payout_lamports(bet_lamports, difficulty, new_steps) - bet_lamports, 0)
+        return max(new_profit - old_profit, 0)
+
+    async def _start_rocket(self, game: GameRecord, bet: SolAmount, usd_price: Decimal, *, session) -> None:
+        difficulty = parse_rocket_difficulty(game.rocket_difficulty)
+        if not game.server_seed:
+            raise GameError("This game is missing its server seed.")
+        fair = self._rng.resolve_rocket(game.server_seed, game.client_seed, game.nonce, difficulty)
+        game.house_seat_ids = [HOUSE_USER_ID]
+        game.record_wager(HOUSE_USER_ID, 0)
+        game.rocket_difficulty = difficulty
+        game.rocket_danger = int(fair.danger)
+        game.rocket_steps = 0
+        game.rocket_hit = None
+        game.ready_ids = [game.creator_id]
+        game.status = GameStatus.ACTIVE
+        game.auto_flip_at = None
+
+    async def _complete_rocket(self, game: GameRecord, usd_price: Decimal, *, session) -> None:
+        bet = SolAmount.from_lamports(game.bet_amount_lamports)
+        reserved = SolAmount.from_lamports(int(game.player_wager_lamports.get(HOUSE_USER_ID, 0)))
+        steps = int(game.rocket_steps)
+        hit = game.rocket_hit is not None
+        payout = (
+            SolAmount.zero()
+            if hit
+            else SolAmount.from_lamports(
+                rocket_payout_lamports(bet.lamports, game.rocket_difficulty, steps)
+            )
+        )
+        leftover = SolAmount.from_lamports(max(reserved.lamports + bet.lamports - payout.lamports, 0))
+        if not leftover.is_zero():
+            _treasury, take = await self._balances.credit_house_reserve(
+                amount=leftover,
+                entry_type=LedgerEntryType.WIN,
+                transaction_type=TransactionType.WIN,
+                price_usd=usd_price,
+                description=f"Rocket house {game.game_id}",
+                game_id=game.game_id,
+                session=session,
+            )
+            game.ledger_ids.append(take.entry_id)
+        if not payout.is_zero():
+            win = await self._balances.credit(
+                user_id=game.creator_id,
+                amount=payout,
+                entry_type=LedgerEntryType.WIN,
+                transaction_type=TransactionType.WIN,
+                price_usd=usd_price,
+                description=f"Rocket win {game.game_id}",
+                game_id=game.game_id,
+                won=payout,
+                session=session,
+            )
+            game.ledger_ids.append(win.ledger_entry.entry_id)
+            game.winner_ids = [game.creator_id]
+        else:
+            game.winner_ids = [HOUSE_USER_ID]
+        game.winner_id = game.winner_ids[0]
+        now = self._clock.now()
+        await self._assign_game_number(game, session=session)
+        bet_usd = game.stake_usd() if game.bet_amount_usd > 0 else self._math.sol_to_fiat(bet, usd_price)
+        payout_usd = self._math.sol_to_fiat(payout, usd_price)
+        won = not hit
+        await self._users.apply_game_stats(
+            game.creator_id,
+            wagered=bet,
+            wagered_usd=bet_usd,
+            max_bet_usd=bet_usd,
+            fees_paid=SolAmount.zero(),
+            won=won,
+            won_usd=payout_usd if won else Decimal("0"),
+            now=now,
+            session=session,
+        )
+        await self._record_race_wager(game.creator_id, bet, game, session=session)
+        game.status = GameStatus.COMPLETED
+        game.house_fee_lamports = 0
+        game.house_fee_usd = Decimal("0")
+        game.winner_payout_lamports = payout.lamports
+        game.per_winner_payout_lamports = payout.lamports
+        game.resolved_at = now
+        game.expires_at = None
+        game.auto_flip_at = None
+        self._logger.info(
+            "game_resolved",
+            winnerIds=game.winner_ids,
+            houseFeeLamports=0,
+            payoutLamports=payout.lamports,
+            gameType=game.game_type.value,
+            rocketSteps=steps,
+            rocketHit=game.rocket_hit,
         )
 
     async def _record_race_wager(self, user_id: str, amount: SolAmount, game: GameRecord, *, session) -> None:

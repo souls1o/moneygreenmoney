@@ -191,6 +191,10 @@ class GameRecord:
     tower_layout: list[int] = field(default_factory=list)
     tower_picks: list[int] = field(default_factory=list)
     tower_hit: int | None = None
+    rocket_difficulty: str = ""
+    rocket_danger: int = -1
+    rocket_steps: int = 0
+    rocket_hit: int | None = None
 
     @property
     def bet_amount(self) -> SolAmount:
@@ -238,6 +242,9 @@ class GameRecord:
     def is_tower(self) -> bool:
         return self.game_type is GameType.TOWER
 
+    def is_rocket(self) -> bool:
+        return self.game_type is GameType.ROCKET
+
     def is_vs_house(self) -> bool:
         return (
             self.is_blackjack()
@@ -245,6 +252,7 @@ class GameRecord:
             or self.is_mines()
             or self.is_baccarat()
             or self.is_tower()
+            or self.is_rocket()
         )
 
     def current_blackjack_hand(self) -> BlackjackHand | None:
@@ -266,6 +274,7 @@ class GameRecord:
             and not self.is_limbo()
             and not self.is_mines()
             and not self.is_tower()
+            and not self.is_rocket()
             and not self.is_baccarat()
             and self.status is GameStatus.ACTIVE
         )
@@ -296,7 +305,14 @@ class GameRecord:
             return "2v2"
         if self.is_open_ffa():
             return "v".join(["1"] * self.seat_capacity())
-        if self.is_blackjack() or self.is_limbo() or self.is_mines() or self.is_baccarat() or self.is_tower():
+        if (
+            self.is_blackjack()
+            or self.is_limbo()
+            or self.is_mines()
+            or self.is_baccarat()
+            or self.is_tower()
+            or self.is_rocket()
+        ):
             return "vs House"
         if self.is_jackpot():
             count = max(len(self.player_ids()), 1)
@@ -478,7 +494,14 @@ class GameRecord:
         stake = self.stake_usd()
         if not self.winner_ids:
             return Decimal("0")
-        if self.is_limbo() or self.is_mines() or self.is_jackpot() or self.is_baccarat() or self.is_tower():
+        if (
+            self.is_limbo()
+            or self.is_mines()
+            or self.is_jackpot()
+            or self.is_baccarat()
+            or self.is_tower()
+            or self.is_rocket()
+        ):
             payout = self._vs_house_payout_fiat()
             if self.is_baccarat():
                 return payout - stake
@@ -524,7 +547,14 @@ class GameRecord:
         return bool(humans) and humans <= set(self.ready_ids)
 
     def can_start(self) -> bool:
-        if self.is_target() or self.is_limbo() or self.is_mines() or self.is_tower() or self.is_baccarat():
+        if (
+            self.is_target()
+            or self.is_limbo()
+            or self.is_mines()
+            or self.is_tower()
+            or self.is_rocket()
+            or self.is_baccarat()
+        ):
             return False
         return self.is_full() and self.all_humans_ready() and not self.is_awaiting_rematch_accepts()
 
@@ -592,7 +622,7 @@ class GuildConfigRecord:
             return self.blackjack_outcomes_channel_id
         if game_type is GameType.TARGET:
             return self.target_outcomes_channel_id
-        if game_type in {GameType.LIMBO, GameType.MINES, GameType.TOWER, GameType.BACCARAT}:
+        if game_type in {GameType.LIMBO, GameType.MINES, GameType.TOWER, GameType.ROCKET, GameType.BACCARAT}:
             return self.blackjack_outcomes_channel_id
         if game_type is GameType.JACKPOT:
             return self.jackpot_history_channel_id
@@ -605,7 +635,7 @@ class GuildConfigRecord:
             return None
         if game_type is GameType.TARGET:
             return None
-        if game_type in {GameType.LIMBO, GameType.MINES, GameType.TOWER, GameType.BACCARAT}:
+        if game_type in {GameType.LIMBO, GameType.MINES, GameType.TOWER, GameType.ROCKET, GameType.BACCARAT}:
             return None
         return self.open_coinflip_channel_id or self.open_games_channel_id
 

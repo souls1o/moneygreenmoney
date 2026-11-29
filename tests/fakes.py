@@ -569,6 +569,10 @@ class MemoryGameRepository:
             tower_layout=list(game.tower_layout),
             tower_picks=list(game.tower_picks),
             tower_hit=game.tower_hit,
+            rocket_difficulty=game.rocket_difficulty,
+            rocket_danger=game.rocket_danger,
+            rocket_steps=game.rocket_steps,
+            rocket_hit=game.rocket_hit,
         )
 
 

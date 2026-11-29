@@ -194,6 +194,10 @@ class DocumentMapper:
             "towerLayout": [int(tile) for tile in game.tower_layout],
             "towerPicks": [int(tile) for tile in game.tower_picks],
             "towerHit": game.tower_hit,
+            "rocketDifficulty": game.rocket_difficulty,
+            "rocketDanger": int(game.rocket_danger),
+            "rocketSteps": int(game.rocket_steps),
+            "rocketHit": game.rocket_hit,
         }
 
     def game_from_document(self, document: dict[str, Any]) -> GameRecord:
@@ -292,6 +296,22 @@ class DocumentMapper:
             tower_layout=[int(tile) for tile in (document.get("towerLayout") or [])],
             tower_picks=[int(tile) for tile in (document.get("towerPicks") or [])],
             tower_hit=int(document["towerHit"]) if document.get("towerHit") is not None else None,
+            rocket_difficulty=str(document.get("rocketDifficulty") or document.get("chickenDifficulty") or ""),
+            rocket_danger=int(
+                document["rocketDanger"]
+                if document.get("rocketDanger") is not None
+                else document["chickenDanger"]
+                if document.get("chickenDanger") is not None
+                else -1
+            ),
+            rocket_steps=int(document.get("rocketSteps") or document.get("chickenSteps") or 0),
+            rocket_hit=(
+                int(document["rocketHit"])
+                if document.get("rocketHit") is not None
+                else int(document["chickenHit"])
+                if document.get("chickenHit") is not None
+                else None
+            ),
         )
 
     def _blackjack_card_to_document(self, card: BlackjackCard) -> dict[str, Any]:

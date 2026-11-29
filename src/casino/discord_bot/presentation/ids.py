@@ -79,6 +79,10 @@ class ComponentIdCodec:
     TW_CASH = "tw:cash:"
     TW_NEW = "tw:new:"
     TW_BET = "tw:bet:"
+    RK_STAGE = "rk:s:"
+    RK_CASH = "rk:cash:"
+    RK_NEW = "rk:new:"
+    RK_BET = "rk:bet:"
 
     def join(self, game_id: str) -> str:
         return f"{self.JOIN}{game_id}"
@@ -345,6 +349,39 @@ class ComponentIdCodec:
 
     def parse_tower_bet(self, custom_id: str) -> str | None:
         return custom_id[len(self.TW_BET) :] if custom_id.startswith(self.TW_BET) else None
+
+    def rocket_stage(self, game_id: str, stage: int) -> str:
+        return f"{self.RK_STAGE}{game_id}:{stage}"
+
+    def rocket_cashout(self, game_id: str) -> str:
+        return f"{self.RK_CASH}{game_id}"
+
+    def rocket_new(self, game_id: str) -> str:
+        return f"{self.RK_NEW}{game_id}"
+
+    def rocket_bet(self, game_id: str) -> str:
+        return f"{self.RK_BET}{game_id}"
+
+    def parse_rocket_stage(self, custom_id: str) -> MinesTileTarget | None:
+        if not custom_id.startswith(self.RK_STAGE):
+            return None
+        remainder = custom_id[len(self.RK_STAGE) :]
+        game_id, _, stage = remainder.rpartition(":")
+        if not game_id:
+            return None
+        try:
+            return MinesTileTarget(game_id=game_id, tile=int(stage))
+        except ValueError:
+            return None
+
+    def parse_rocket_cashout(self, custom_id: str) -> str | None:
+        return custom_id[len(self.RK_CASH) :] if custom_id.startswith(self.RK_CASH) else None
+
+    def parse_rocket_new(self, custom_id: str) -> str | None:
+        return custom_id[len(self.RK_NEW) :] if custom_id.startswith(self.RK_NEW) else None
+
+    def parse_rocket_bet(self, custom_id: str) -> str | None:
+        return custom_id[len(self.RK_BET) :] if custom_id.startswith(self.RK_BET) else None
 
     def parse_history(self, custom_id: str) -> HistoryTarget | None:
         if not custom_id.startswith(self.HISTORY):

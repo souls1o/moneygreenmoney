@@ -17,6 +17,12 @@ from casino.domain.baccarat import BaccaratSide, baccarat_total
 from casino.domain.blackjack import BlackjackAction, BlackjackOutcome, hand_total
 from casino.domain.limbo import LIMBO_START, format_limbo_multiplier
 from casino.domain.mines import MINES_TILES, format_mines_multiplier, mines_multiplier
+from casino.domain.rocket import (
+    ROCKET_STAGES,
+    format_rocket_multiplier,
+    rocket_multiplier,
+    rocket_visible_stages,
+)
 from casino.domain.tower import (
     TOWER_FLOORS,
     format_tower_multiplier,
@@ -184,6 +190,8 @@ class EmbedFactory:
             return self.house_baccarat_table(game)
         if game.is_tower():
             return self.tower_table(game)
+        if game.is_rocket():
+            return self.rocket_table(game)
         if game.is_target():
             return self.target_table(game)
         mode_label = self._mode_label(game)
@@ -339,7 +347,7 @@ class EmbedFactory:
         )
         if actions and finished:
             builder.button(
-                "New Round",
+                "Repeat",
                 style=discord.ButtonStyle.success,
                 custom_id=self._ids.limbo_new(game.game_id),
             ).button(
@@ -401,7 +409,7 @@ class EmbedFactory:
             )
         elif actions and finished:
             builder.button(
-                "New Round",
+                "Repeat",
                 style=discord.ButtonStyle.success,
                 custom_id=self._ids.mines_new(game.game_id),
             ).button(
@@ -557,7 +565,7 @@ class EmbedFactory:
             )
         elif actions and reveal and finished:
             builder.button(
-                "New Round",
+                "Repeat",
                 style=discord.ButtonStyle.success,
                 custom_id=self._ids.house_baccarat_new(game.game_id),
             ).button(
@@ -622,7 +630,7 @@ class EmbedFactory:
             )
         elif actions and finished:
             builder.button(
-                "New Round",
+                "Repeat",
                 style=discord.ButtonStyle.success,
                 custom_id=self._ids.tower_new(game.game_id),
             ).button(
@@ -641,6 +649,96 @@ class EmbedFactory:
                 custom_id=self._ids.verify_game(game.game_id),
             )
         return builder.build()
+
+    async def rocket_panel(self, game: GameRecord) -> CasinoPanel:
+        return self.rocket_table(game, balance_text=await self._blackjack_balance_line(game))
+
+    def rocket_table(
+        self,
+        game: GameRecord,
+        *,
+        actions: bool = True,
+        balance_text: str = "",
+        history: bool = False,
+    ) -> CasinoPanel:
+        steps = int(game.rocket_steps)
+        playing = game.status is GameStatus.ACTIVE
+        finished = game.status is GameStatus.COMPLETED
+        current = format_rocket_multiplier(rocket_multiplier(game.rocket_difficulty or "easy", steps))
+        difficulty = game.rocket_difficulty.title() if game.rocket_difficulty else "Rocket"
+        lines = [
+            f"{self._mention(game.creator_id)} · **{difficulty}** · stage **{steps}/{ROCKET_STAGES}** · **{current}x**"
+        ]
+        if finished:
+            change = self._player_balance_change(game, game.creator_id)
+            if game.rocket_hit is not None:
+                lines.append(f"The rocket exploded on stage **{game.rocket_hit + 1}**.  {change}")
+            else:
+                lines.append(
+                    f"Cashed out after **{steps}** stage{'s' if steps != 1 else ''}.  {change}"
+                )
+        if balance_text:
+            lines.append(balance_text)
+        title = self._vs_house_title(game, "Rocket") if history and finished else "Rocket"
+        builder = self.builder(title, description="\n".join(lines)).persistent()
+        for stage in rocket_visible_stages(steps):
+            builder.button(**self._rocket_stage_button(game, stage, playing=playing))
+            builder.row()
+        builder.field("Wager", self._wager_usd(game)).divider()
+        if actions and playing:
+            builder.button(
+                "Cash out",
+                style=discord.ButtonStyle.success,
+                custom_id=self._ids.rocket_cashout(game.game_id),
+                disabled=steps <= 0,
+            )
+        elif actions and finished:
+            builder.button(
+                "Repeat",
+                style=discord.ButtonStyle.success,
+                custom_id=self._ids.rocket_new(game.game_id),
+            ).button(
+                "Change Bet",
+                style=discord.ButtonStyle.secondary,
+                custom_id=self._ids.rocket_bet(game.game_id),
+            ).button(
+                "Verify",
+                style=discord.ButtonStyle.secondary,
+                custom_id=self._ids.verify_game(game.game_id),
+            )
+        elif actions is False and finished:
+            builder.button(
+                "Verify",
+                style=discord.ButtonStyle.secondary,
+                custom_id=self._ids.verify_game(game.game_id),
+            )
+        return builder.build()
+
+    def _rocket_stage_button(self, game: GameRecord, stage: int, *, playing: bool) -> dict[str, object]:
+        steps = int(game.rocket_steps)
+        multiplier = format_rocket_multiplier(
+            rocket_multiplier(game.rocket_difficulty or "easy", stage + 1)
+        )
+        exploded = game.rocket_hit is not None and stage == game.rocket_hit
+        last_safe = steps > 0 and stage == steps - 1 and not exploded
+        if exploded:
+            label = f"💥 {multiplier}x"
+            style = discord.ButtonStyle.danger
+        elif last_safe:
+            label = f"🚀 {multiplier}x"
+            style = discord.ButtonStyle.success
+        elif stage < steps:
+            label = f"{multiplier}x"
+            style = discord.ButtonStyle.success
+        else:
+            label = f"{multiplier}x"
+            style = discord.ButtonStyle.secondary
+        return {
+            "label": label,
+            "style": style,
+            "custom_id": self._ids.rocket_stage(game.game_id, stage),
+            "disabled": not (playing and stage == steps),
+        }
 
     def jackpot_table(self, jackpot: JackpotRecord, *, history: bool = False) -> CasinoPanel:
         from casino.domain.jackpot import max_join_lamports, win_chance
@@ -1019,6 +1117,8 @@ class EmbedFactory:
             return self.house_baccarat_table(game, actions=False, history=True)
         if game.is_tower():
             return self.tower_table(game, actions=False, history=True)
+        if game.is_rocket():
+            return self.rocket_table(game, actions=False, history=True)
         if game.is_target():
             return self.target_table(game)
         title = self._game_title(game)
@@ -1116,7 +1216,7 @@ class EmbedFactory:
         builder = self.builder(
             "Provably Fair",
             description=(
-                "Blackjack, limbo, mines, baccarat, and tower lock `SHA256(server_seed)` on your account **before** "
+                "Blackjack, limbo, mines, baccarat, tower, and rocket lock `SHA256(server_seed)` on your account **before** "
                 "the next bet. Your client seed is yours — randomize it in `/settings` any time "
                 "before you play. After the round, Verify reveals the server seed so SHA-256 must "
                 "match the hash you already had.\n\n"
@@ -1133,6 +1233,7 @@ class EmbedFactory:
                 "• **Mines** — HMAC of `clientSeed:nonce:mines:drawIndex` plants each mine on the 5×5 board.\n"
                 "• **Baccarat** — HMAC of `clientSeed:nonce:shoe:drawIndex` deals Player then Banker cards.\n"
                 "• **Tower** — HMAC of `clientSeed:nonce:tower:floorIndex` plants the bomb on each floor.\n"
+                "• **Rocket** — HMAC of `clientSeed:nonce:rocket:drawIndex` places the fail stage.\n"
                 "• **Target** — paste nonce as `gameNonce:target:0` for the draw (1–999). "
                 "House picks use `gameNonce:target:1`."
             ),
@@ -1153,6 +1254,8 @@ class EmbedFactory:
             return self._house_baccarat_fair(game, revealed)
         if game.is_tower():
             return self._tower_fair(game, revealed)
+        if game.is_rocket():
+            return self._rocket_fair(game, revealed)
         if game.is_target():
             return self._target_fair(game, revealed)
         return self._coinflip_fair(game, revealed)
@@ -1372,6 +1475,9 @@ class EmbedFactory:
         if game.is_tower():
             difficulty = game.tower_difficulty.title() if game.tower_difficulty else "Tower"
             return f"Tower {difficulty} vs House"
+        if game.is_rocket():
+            difficulty = game.rocket_difficulty.title() if game.rocket_difficulty else "Rocket"
+            return f"Rocket {difficulty} vs House"
         if game.is_blackjack():
             return "Blackjack vs House"
         if game.is_jackpot():
@@ -2511,6 +2617,40 @@ class EmbedFactory:
             .field("Game nonce", str(game.nonce))
             .divider()
             .field("Bombs", bombs)
+            .button("Open verifier", url=self._container.settings.verify_page_url())
+            .build()
+        )
+
+    def _rocket_fair(self, game: GameRecord, revealed: bool) -> CasinoPanel:
+        seed = f"`{game.server_seed}`" if revealed and game.server_seed else "Hidden until the round completes"
+        danger = (
+            str(game.rocket_danger + 1)
+            if revealed and game.rocket_danger >= 0
+            else "Hidden"
+        )
+        description = (
+            f"**{self._game_title(game)}** — 20 stages, {game.rocket_difficulty or 'easy'} difficulty.\n\n"
+            "**What each number means**\n"
+            "• **Server seed hash** — shown when the round starts.\n"
+            "• **Server seed** — revealed when the round ends.\n"
+            "• **Client seed** — your `/settings` client seed for this round.\n"
+            "• **Game nonce** — this round's counter.\n\n"
+            "**How to replay the fail stage**\n"
+            f"HMAC-SHA256(server_seed, `{game.client_seed}:{game.nonce}:rocket:drawIndex`). "
+            "Each draw is `mod (20 - drawIndex)`. The smallest result is the fail stage."
+        )
+        return (
+            self.builder("Provably fair check", description=description)
+            .divider()
+            .field("Server seed hash", f"`{game.server_seed_hash}`")
+            .divider()
+            .field("Server seed", seed)
+            .divider()
+            .field("Client seed", self._client_seed_display(game))
+            .divider()
+            .field("Game nonce", str(game.nonce))
+            .divider()
+            .field("Fail stage", danger)
             .button("Open verifier", url=self._container.settings.verify_page_url())
             .build()
         )

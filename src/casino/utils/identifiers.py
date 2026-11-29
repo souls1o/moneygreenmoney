@@ -19,6 +19,7 @@ class IdentifierFactory:
         GameType.JACKPOT: "jp",
         GameType.BACCARAT: "bc",
         GameType.TOWER: "tw",
+        GameType.ROCKET: "rk",
     }
     LEDGER_PREFIX = "ld"
     TX_PREFIX = "tx"

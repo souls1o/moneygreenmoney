@@ -87,6 +87,13 @@ class FairTower:
 
 
 @dataclass(frozen=True, slots=True)
+class FairRocket:
+    digest: str
+    danger: int
+    samples: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class FairTarget:
     digest: str
     value: int
@@ -268,6 +275,29 @@ class ProvablyFairService:
             ).hexdigest()
             mines.append(int(digest[:8], 16) % columns)
         return FairTower(digest=digest, mines=tuple(mines))
+
+    def resolve_rocket(
+        self,
+        server_seed: str,
+        client_seed: str,
+        nonce: int,
+        difficulty: str,
+    ) -> FairRocket:
+        from casino.domain.rocket import ROCKET_STAGES, rocket_danger_samples
+
+        samples: list[int] = []
+        digest = ""
+        draws = rocket_danger_samples(difficulty)
+        for index in range(draws):
+            digest = hmac.new(
+                server_seed.encode("utf-8"),
+                f"{client_seed}:{nonce}:rocket:{index}".encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            span = max(ROCKET_STAGES - index, 1)
+            samples.append(int(digest[:8], 16) % span)
+        danger = min(samples) if samples else 0
+        return FairRocket(digest=digest, danger=int(danger), samples=tuple(samples))
 
     def resolve_jackpot(
         self,

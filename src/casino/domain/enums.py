@@ -13,6 +13,7 @@ class GameType(StrEnum):
     JACKPOT = "jackpot"
     BACCARAT = "baccarat"
     TOWER = "tower"
+    ROCKET = "rocket"
 
 
 class GameMode(StrEnum):
@@ -132,6 +133,7 @@ class GuildConfigSlot(StrEnum):
             GameType.LIMBO,
             GameType.MINES,
             GameType.TOWER,
+            GameType.ROCKET,
             GameType.BACCARAT,
         }:
             return cls.BLACKJACK_OUTCOMES
