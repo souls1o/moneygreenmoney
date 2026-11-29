@@ -290,10 +290,6 @@ class EmbedFactory:
                 "Change Bet",
                 style=discord.ButtonStyle.secondary,
                 custom_id=self._ids.blackjack_bet(game.game_id),
-            ).button(
-                "Verify",
-                style=discord.ButtonStyle.secondary,
-                custom_id=self._ids.verify_game(game.game_id),
             )
         return builder.build()
 
@@ -354,10 +350,6 @@ class EmbedFactory:
                 "Change Bet",
                 style=discord.ButtonStyle.secondary,
                 custom_id=self._ids.limbo_bet(game.game_id),
-            ).button(
-                "Verify",
-                style=discord.ButtonStyle.secondary,
-                custom_id=self._ids.verify_game(game.game_id),
             )
         elif actions is False and finished:
             builder.button(
@@ -416,10 +408,6 @@ class EmbedFactory:
                 "Change Bet",
                 style=discord.ButtonStyle.secondary,
                 custom_id=self._ids.mines_bet(game.game_id),
-            ).button(
-                "Verify",
-                style=discord.ButtonStyle.secondary,
-                custom_id=self._ids.verify_game(game.game_id),
             )
         elif actions is False and finished:
             builder.button(
@@ -572,10 +560,6 @@ class EmbedFactory:
                 "Change Bet",
                 style=discord.ButtonStyle.secondary,
                 custom_id=self._ids.house_baccarat_bet(game.game_id),
-            ).button(
-                "Verify",
-                style=discord.ButtonStyle.secondary,
-                custom_id=self._ids.verify_game(game.game_id),
             )
         elif actions is False and finished:
             builder.button(
@@ -637,10 +621,6 @@ class EmbedFactory:
                 "Change Bet",
                 style=discord.ButtonStyle.secondary,
                 custom_id=self._ids.tower_bet(game.game_id),
-            ).button(
-                "Verify",
-                style=discord.ButtonStyle.secondary,
-                custom_id=self._ids.verify_game(game.game_id),
             )
         elif actions is False and finished:
             builder.button(
@@ -701,10 +681,6 @@ class EmbedFactory:
                 "Change Bet",
                 style=discord.ButtonStyle.secondary,
                 custom_id=self._ids.rocket_bet(game.game_id),
-            ).button(
-                "Verify",
-                style=discord.ButtonStyle.secondary,
-                custom_id=self._ids.verify_game(game.game_id),
             )
         elif actions is False and finished:
             builder.button(
