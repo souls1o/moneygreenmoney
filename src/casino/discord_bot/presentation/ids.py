@@ -312,8 +312,8 @@ class ComponentIdCodec:
                     return BaccaratBetTarget(baccarat_id=game_id, side=side)
         return None
 
-    def tower_tile(self, game_id: str, tile: int) -> str:
-        return f"{self.TW_TILE}{game_id}:{tile}"
+    def tower_tile(self, game_id: str, tile: int, *, floor: int = 0) -> str:
+        return f"{self.TW_TILE}{game_id}:{floor}:{tile}"
 
     def tower_cashout(self, game_id: str) -> str:
         return f"{self.TW_CASH}{game_id}"
@@ -328,9 +328,10 @@ class ComponentIdCodec:
         if not custom_id.startswith(self.TW_TILE):
             return None
         remainder = custom_id[len(self.TW_TILE) :]
-        game_id, _, tile = remainder.rpartition(":")
-        if not game_id:
+        game_id, _, rest = remainder.partition(":")
+        if not game_id or not rest:
             return None
+        tile = rest.rpartition(":")[2] if ":" in rest else rest
         try:
             return MinesTileTarget(game_id=game_id, tile=int(tile))
         except ValueError:

@@ -17,7 +17,12 @@ from casino.domain.baccarat import BaccaratSide, baccarat_total
 from casino.domain.blackjack import BlackjackAction, BlackjackOutcome, hand_total
 from casino.domain.limbo import LIMBO_START, format_limbo_multiplier
 from casino.domain.mines import MINES_TILES, format_mines_multiplier, mines_multiplier
-from casino.domain.tower import TOWER_FLOORS, format_tower_multiplier, tower_multiplier
+from casino.domain.tower import (
+    TOWER_FLOORS,
+    format_tower_multiplier,
+    tower_multiplier,
+    tower_visible_floors,
+)
 from casino.domain.rain import RAIN_JOIN_STATUS, RainJoinEligibility
 from casino.domain.investor import InvestorPosition
 from casino.domain.enums import (
@@ -443,25 +448,30 @@ class EmbedFactory:
             "disabled": (not playing) or opened,
         }
 
-    def _tower_floor_cells(self, game: GameRecord, floor: int, tiles: int, *, playing: bool) -> str:
-        cells: list[str] = []
+    def _tower_tile_button(
+        self,
+        game: GameRecord,
+        floor: int,
+        index: int,
+        *,
+        playing: bool,
+    ) -> dict[str, object]:
         climbed = len(game.tower_picks)
         mine = game.tower_layout[floor] if floor < len(game.tower_layout) else None
         pick = game.tower_picks[floor] if floor < climbed else None
-        finished = game.status is GameStatus.COMPLETED
         current = playing and floor == climbed
-        for index in range(tiles):
-            if pick is not None and pick == index and mine == index:
-                cells.append("💣")
-            elif pick is not None and pick == index:
-                cells.append("💎")
-            elif finished and mine == index:
-                cells.append("💣")
-            elif current:
-                cells.append("▣")
-            else:
-                cells.append("□")
-        return " ".join(cells)
+        if pick is not None and pick == index and mine == index:
+            label, style = "💣", discord.ButtonStyle.danger
+        elif pick is not None and pick == index:
+            label, style = "💎", discord.ButtonStyle.success
+        else:
+            label, style = "\u200b", discord.ButtonStyle.secondary
+        return {
+            "label": label,
+            "style": style,
+            "custom_id": self._ids.tower_tile(game.game_id, index, floor=floor),
+            "disabled": not current,
+        }
 
     async def house_baccarat_panel(
         self,
@@ -598,15 +608,10 @@ class EmbedFactory:
         title = self._vs_house_title(game, "Tower") if history and finished else "Tower"
         builder = self.builder(title, description="\n".join(lines)).persistent()
         tiles = max(int(game.tower_tiles), 2)
-        for display in range(TOWER_FLOORS, 0, -1):
-            builder.field(f"Floor {display}", self._tower_floor_cells(game, display - 1, tiles, playing=playing))
-        if playing and floors < TOWER_FLOORS:
+        for floor in tower_visible_floors(floors):
             for index in range(tiles):
-                builder.button(
-                    str(index + 1),
-                    style=discord.ButtonStyle.secondary,
-                    custom_id=self._ids.tower_tile(game.game_id, index),
-                )
+                builder.button(**self._tower_tile_button(game, floor, index, playing=playing))
+            builder.row()
         builder.field("Wager", self._wager_usd(game)).divider()
         if actions and playing:
             builder.button(

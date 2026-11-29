@@ -134,6 +134,10 @@ class EmbedBuilder:
         self._timeout = None
         return self
 
+    def row(self) -> Self:
+        self._flush_buttons()
+        return self
+
     def button(
         self,
         label: str,

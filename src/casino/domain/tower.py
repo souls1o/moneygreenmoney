@@ -7,6 +7,7 @@ from casino.errors import GameError
 
 TOWER_EDGE = Decimal("0.03")
 TOWER_FLOORS = 8
+TOWER_PAGE_FLOORS = 4
 TOWER_TICK = Decimal("0.01")
 TOWER_DIFFICULTIES = {
     "easy": 4,
@@ -25,6 +26,12 @@ def parse_tower_difficulty(value: object) -> str:
 
 def tower_tiles_for(difficulty: object) -> int:
     return TOWER_DIFFICULTIES[parse_tower_difficulty(difficulty)]
+
+
+def tower_visible_floors(climbed: int) -> tuple[int, ...]:
+    page = 0 if int(climbed) < TOWER_PAGE_FLOORS else TOWER_PAGE_FLOORS
+    end = min(page + TOWER_PAGE_FLOORS, TOWER_FLOORS)
+    return tuple(range(end - 1, page - 1, -1))
 
 
 def tower_survival_chance(tiles: int, floors: int) -> Fraction:
