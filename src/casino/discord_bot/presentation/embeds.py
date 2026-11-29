@@ -2016,27 +2016,28 @@ class EmbedFactory:
             .build()
         )
 
-    def wager_race_table(self, race: WagerRaceRecord) -> CasinoPanel:
+    def wager_race_table(
+        self, race: WagerRaceRecord, *, prize_usd: list[str] | None = None
+    ) -> CasinoPanel:
         math = self._container.math
-        prizes = list(race.prize_usd) + ["0"] * 5
-        labels = ("1st", "2nd", "3rd", "4th", "5th")
-        prize_lines = []
-        for index, label in enumerate(labels):
-            usd = Decimal(str(prizes[index] or "0"))
-            prize_lines.append(f"{label} `{math.format_fiat_symbol(usd, 'USD')}`")
+        prizes = list(prize_usd if prize_usd is not None else race.prize_usd) + ["0"] * 5
         ranked = race.ranked()
         standings: list[str] = []
         for place in range(1, 6):
+            prize = math.format_fiat_symbol(Decimal(str(prizes[place - 1] or "0")), "USD")
             if place <= len(ranked):
-                user_id, lamports = ranked[place - 1]
-                wagered = SolAmount.from_lamports(lamports)
-                paid = race.payouts_lamports.get(user_id)
-                payout = f" · paid `{math.format_sol(SolAmount.from_lamports(paid))} SOL`" if paid else ""
-                standings.append(
-                    f"**{place}.** {self._mention(user_id)} — `{math.format_sol(wagered)} SOL`{payout}"
-                )
+                user_id, _amount = ranked[place - 1]
+                wagered = math.format_fiat_symbol(race.wagered_usd(user_id), "USD")
+                if user_id in race.payouts_lamports:
+                    standings.append(
+                        f"**{place}.** {self._mention(user_id)} — `{wagered}` · paid `{prize}`"
+                    )
+                else:
+                    standings.append(
+                        f"**{place}.** {self._mention(user_id)} — `{wagered}` · `{prize}`"
+                    )
             else:
-                standings.append(f"**{place}.** —")
+                standings.append(f"**{place}.** — · `{prize}`")
         status = "Live" if race.status is WagerRaceStatus.OPEN else "Settled"
         ends = ""
         if race.ends_at is not None:
@@ -2051,11 +2052,10 @@ class EmbedFactory:
                     f"**{status}.** Starts every Monday at 10:00 GMT. "
                     "Prizes come from the house book and are taken from founder and investor equity "
                     "by ownership share.\n"
-                    "Limbo only counts the amount at risk, so 1.01x spam barely moves the board."
+                    "Every game counts the full wager, including Limbo."
                 ),
             )
             .persistent()
-            .field("Prizes", " · ".join(prize_lines))
             .field("Standings", "\n".join(standings))
             .field("Ends", ends or "—")
             .build()

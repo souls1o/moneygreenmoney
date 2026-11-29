@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 
 from pymongo.errors import DuplicateKeyError
 
@@ -11,9 +11,11 @@ from casino.domain.wager_race import (
     prize_usd_list,
     prizes_to_lamports,
     qualifying_lamports,
+    qualifying_usd,
     race_id_for,
     race_week_end,
     race_week_start,
+    usd_cents,
 )
 from casino.errors import InsufficientHouseReserveError, NotFoundError
 from casino.logging.logger import get_logger
@@ -63,6 +65,7 @@ class WagerRaceService:
         *,
         game_type: GameType,
         limbo_target: Decimal | None = None,
+        wager_usd: Decimal | None = None,
         session=None,
     ) -> WagerRaceRecord | None:
         if not guild_id or not user_id or user_id == HOUSE_USER_ID:
@@ -78,7 +81,27 @@ class WagerRaceService:
         now = self._clock.now()
         if live.ends_at is not None and live.ends_at <= now:
             return None
-        return await self._races.add_wager(live.race_id, user_id, counted, session=session)
+        quote = await self._prices.get_quote(allow_stale=True)
+        usd_price = quote.sol_price("USD")
+        if wager_usd is not None:
+            counted_usd = qualifying_usd(wager_usd, wager_lamports, counted)
+        else:
+            counted_usd = (SolAmount.from_lamports(counted).to_decimal() * usd_price).quantize(
+                Decimal("0.01"), rounding=ROUND_DOWN
+            )
+        missing = {
+            other_id: usd_cents(SolAmount.from_lamports(lamports).to_decimal() * usd_price)
+            for other_id, lamports in live.wagers_lamports.items()
+            if other_id != user_id and other_id not in live.wagers_usd_cents and int(lamports) > 0
+        }
+        return await self._races.add_wager(
+            live.race_id,
+            user_id,
+            counted,
+            usd_cents(counted_usd),
+            session=session,
+            set_usd_cents=missing or None,
+        )
 
     async def ensure_open(
         self,
@@ -91,7 +114,7 @@ class WagerRaceService:
         starts = race_week_start(now)
         live = await self._races.find_open(guild_id)
         if live is not None and live.starts_at == starts:
-            return live
+            return await self.sync_open_prizes(live)
         if live is not None and live.ends_at is not None and live.ends_at <= now:
             await self.settle(live.race_id)
         race_id = race_id_for(guild_id, starts)
@@ -128,6 +151,26 @@ class WagerRaceService:
             raise
         self._logger.info("wager_race_opened", raceId=race.race_id, guildId=guild_id, endsAt=str(race.ends_at))
         return race
+
+    async def sync_open_prizes(self, race: WagerRaceRecord) -> WagerRaceRecord:
+        if not race.is_open():
+            return race
+        config = await self._configs.get(race.guild_id)
+        quote = await self._prices.get_quote(allow_stale=True)
+        prizes_usd = prize_usd_list(
+            config.wager_race_first_usd,
+            config.wager_race_second_usd,
+            config.wager_race_third_usd,
+            config.wager_race_fourth_fifth_usd,
+        )
+        prize_usd = [str(value) for value in prizes_usd]
+        prize_lamports = prizes_to_lamports(prizes_usd, quote.sol_price("USD"))
+        if prize_usd == [str(value) for value in race.prize_usd] and prize_lamports == list(
+            race.prize_lamports
+        ):
+            return race
+        updated = await self._races.set_prizes(race.race_id, prize_usd, prize_lamports)
+        return updated or race
 
     async def settle_due(self) -> list[WagerRaceRecord]:
         settled: list[WagerRaceRecord] = []

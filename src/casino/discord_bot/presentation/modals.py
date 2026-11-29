@@ -733,6 +733,11 @@ class WagerRacePrizesModal(discord.ui.Modal, title="Wager race prizes"):
         except Exception as exc:
             await interaction.response.send_message(**self._errors.panel_for(exc).send_kwargs(ephemeral=True))
             return
+        from casino.discord_bot.bot import CasinoBot
+
+        bot = interaction.client
+        if isinstance(bot, CasinoBot):
+            await bot.wager_race.ensure(self._guild_id)
         panel = build_admin_config(self._container, self._embeds, config, page=7)
         await interaction.response.send_message(**panel.send_kwargs(ephemeral=True))
 

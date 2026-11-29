@@ -653,6 +653,7 @@ class WagerRaceRecord:
     starts_at: datetime | None = None
     ends_at: datetime | None = None
     wagers_lamports: dict[str, int] = field(default_factory=dict)
+    wagers_usd_cents: dict[str, int] = field(default_factory=dict)
     prize_usd: list[str] = field(default_factory=list)
     prize_lamports: list[int] = field(default_factory=list)
     payouts_lamports: dict[str, int] = field(default_factory=dict)
@@ -670,7 +671,17 @@ class WagerRaceRecord:
     def ranked(self, *, limit: int = 5) -> list[tuple[str, int]]:
         from casino.domain.wager_race import ranked_entries
 
+        players = [user_id for user_id, lamports in self.wagers_lamports.items() if int(lamports) > 0]
+        if players and all(user_id in self.wagers_usd_cents for user_id in players):
+            return ranked_entries(self.wagers_usd_cents, limit=limit)
         return ranked_entries(self.wagers_lamports, limit=limit)
+
+    def wagered_usd(self, user_id: str) -> Decimal:
+        from casino.domain.wager_race import cents_to_usd
+
+        if user_id in self.wagers_usd_cents:
+            return cents_to_usd(self.wagers_usd_cents[user_id])
+        return Decimal("0")
 
     def prize_for_place(self, place: int) -> int:
         index = place - 1

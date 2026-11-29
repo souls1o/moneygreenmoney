@@ -6,10 +6,8 @@ import pytest
 
 from casino.domain.enums import GameType, LedgerEntryType, WagerRaceStatus
 from casino.domain.investor import equity_lamports
-from casino.domain.limbo import LIMBO_EDGE
 from casino.domain.records import GuildConfigRecord, UserRecord
 from casino.domain.wager_race import (
-    limbo_qualifying_lamports,
     qualifying_lamports,
     race_week_end,
     race_week_start,
@@ -42,16 +40,10 @@ def test_week_starts_monday_10_gmt() -> None:
     assert race_week_end(start) == datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
 
 
-def test_limbo_low_multiplier_counts_almost_none() -> None:
+def test_race_counts_full_wager_including_limbo() -> None:
     wager = 1_000_000_000
-    low = limbo_qualifying_lamports(wager, Decimal("1.01"))
-    mid = limbo_qualifying_lamports(wager, Decimal("2.00"))
-    assert low < wager // 20
-    assert mid > wager // 3
     assert qualifying_lamports(wager, game_type=GameType.COINFLIP) == wager
-    assert qualifying_lamports(wager, game_type=GameType.LIMBO, limbo_target=Decimal("1.01")) == low
-    expected_mid = int((Decimal(wager) * (Decimal("1") - (Decimal("1") - LIMBO_EDGE) / Decimal("2"))).to_integral_value())
-    assert mid == expected_mid
+    assert qualifying_lamports(wager, game_type=GameType.LIMBO, limbo_target=Decimal("1.01")) == wager
 
 
 def test_ranked_entries_sort_by_wager() -> None:
@@ -115,10 +107,12 @@ async def test_record_wager_ranks_players() -> None:
     assert live is not None
     assert live.race_id == race.race_id
     ranked = live.ranked()
-    assert ranked[0] == ("2", 5_000_000_000)
-    assert ranked[1] == ("1", 1_000_000_000)
-    assert ranked[2][0] == "3"
-    assert ranked[2][1] < 200_000_000
+    assert ranked[0] == ("2", 50_000)
+    assert ranked[1] == ("3", 20_000)
+    assert ranked[2] == ("1", 10_000)
+    assert live.wagered_usd("2") == Decimal("500.00")
+    assert live.wagered_usd("3") == Decimal("200.00")
+    assert live.wagered_usd("1") == Decimal("100.00")
 
 
 @pytest.mark.asyncio
@@ -159,3 +153,34 @@ async def test_settle_pays_from_house_book_by_ownership() -> None:
     assert users.users["1"].sol_balance_lamports == race.payouts_lamports["1"]
     prizes = [entry for entry in ledger.entries if entry.type is LedgerEntryType.WAGER_RACE]
     assert prizes
+
+
+@pytest.mark.asyncio
+async def test_ensure_open_copies_config_prizes_onto_existing_race() -> None:
+    service, _users, _house, races, _ledger, _clock = _service()
+    race = await service.ensure_open("99")
+    race.prize_usd = ["0", "0", "0", "0", "0"]
+    race.prize_lamports = [0, 0, 0, 0, 0]
+    races.items[race.race_id] = race
+    live = await service.ensure_open("99")
+    assert [Decimal(value) for value in live.prize_usd] == [
+        Decimal("100"),
+        Decimal("50"),
+        Decimal("25"),
+        Decimal("10"),
+        Decimal("10"),
+    ]
+    assert live.prize_lamports[0] > 0
+
+
+@pytest.mark.asyncio
+async def test_recorded_usd_does_not_follow_sol_price() -> None:
+    service, _users, _house, races, _ledger, _clock = _service()
+    await service.ensure_open("99")
+    await service.record_wager(
+        "99", "1", 1_000_000_000, game_type=GameType.COINFLIP, wager_usd=Decimal("80.00")
+    )
+    service._prices.set_usd(Decimal("200"))
+    live = await races.find_open("99")
+    assert live is not None
+    assert live.wagered_usd("1") == Decimal("80.00")

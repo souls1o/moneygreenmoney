@@ -2625,12 +2625,16 @@ class GameService:
         if self._wager_races is None or not game.guild_id:
             return
         try:
+            stake = game.stake_usd()
+            if game.bet_amount_lamports > 0 and amount.lamports != game.bet_amount_lamports:
+                stake = stake * Decimal(amount.lamports) / Decimal(game.bet_amount_lamports)
             await self._wager_races.record_wager(
                 game.guild_id,
                 user_id,
                 amount.lamports,
                 game_type=game.game_type,
                 limbo_target=game.limbo_target,
+                wager_usd=stake,
                 session=session,
             )
         except Exception:

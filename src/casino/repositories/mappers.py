@@ -870,6 +870,7 @@ class DocumentMapper:
             "startsAt": race.starts_at,
             "endsAt": race.ends_at,
             "wagersLamports": {key: int(value) for key, value in race.wagers_lamports.items()},
+            "wagersUsdCents": {key: int(value) for key, value in race.wagers_usd_cents.items()},
             "prizeUsd": list(race.prize_usd),
             "prizeLamports": [int(value) for value in race.prize_lamports],
             "payoutsLamports": {key: int(value) for key, value in race.payouts_lamports.items()},
@@ -884,6 +885,7 @@ class DocumentMapper:
 
     def wager_race_from_document(self, document: dict[str, Any]) -> WagerRaceRecord:
         wagers = document.get("wagersLamports") or {}
+        wagers_usd = document.get("wagersUsdCents") or {}
         payouts = document.get("payoutsLamports") or {}
         return WagerRaceRecord(
             race_id=document["raceId"],
@@ -892,6 +894,7 @@ class DocumentMapper:
             starts_at=self._time.to_utc(document.get("startsAt")),
             ends_at=self._time.to_utc(document.get("endsAt")),
             wagers_lamports={str(key): int(value) for key, value in wagers.items()},
+            wagers_usd_cents={str(key): int(value) for key, value in wagers_usd.items()},
             prize_usd=[str(value) for value in (document.get("prizeUsd") or [])],
             prize_lamports=[int(value) for value in (document.get("prizeLamports") or [])],
             payouts_lamports={str(key): int(value) for key, value in payouts.items()},

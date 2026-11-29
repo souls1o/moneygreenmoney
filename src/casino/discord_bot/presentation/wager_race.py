@@ -4,7 +4,9 @@ import discord
 
 from casino.container import AppContainer
 from casino.discord_bot.presentation.embeds import EmbedFactory
+from casino.domain.enums import WagerRaceStatus
 from casino.domain.records import WagerRaceRecord
+from casino.domain.wager_race import prize_usd_list
 from casino.logging.logger import get_logger
 
 
@@ -61,7 +63,7 @@ class WagerRacePresenter:
         race: WagerRaceRecord,
         message: discord.Message | None,
     ) -> discord.Message:
-        panel = self._embeds.wager_race_table(race)
+        panel = await self._panel(race)
         if message is None:
             message = await channel.send(**panel.send_kwargs())
             panel.stop()
@@ -72,7 +74,9 @@ class WagerRacePresenter:
                 panel.stop()
             except discord.HTTPException:
                 panel.stop()
-                message = await channel.send(**self._embeds.wager_race_table(race).send_kwargs())
+                retry = await self._panel(race)
+                message = await channel.send(**retry.send_kwargs())
+                retry.stop()
                 await self._container.wager_races.attach_listing(race.race_id, str(channel.id), str(message.id))
         await self._container.guild_configs.set_wager_race_message(race.guild_id, str(message.id))
         return message
@@ -83,7 +87,7 @@ class WagerRacePresenter:
         channel = await self._text_channel(race.channel_id)
         if channel is None:
             return
-        panel = self._embeds.wager_race_table(race)
+        panel = await self._panel(race)
         try:
             message = await channel.fetch_message(int(race.message_id))
             await message.edit(**panel.edit_kwargs())
@@ -100,3 +104,18 @@ class WagerRacePresenter:
             except discord.HTTPException:
                 return None
         return channel if isinstance(channel, discord.TextChannel) else None
+
+    async def _panel(self, race: WagerRaceRecord):
+        prize_usd = list(race.prize_usd)
+        if race.status is WagerRaceStatus.OPEN:
+            config = await self._container.guild_configs.get(race.guild_id)
+            prize_usd = [
+                str(value)
+                for value in prize_usd_list(
+                    config.wager_race_first_usd,
+                    config.wager_race_second_usd,
+                    config.wager_race_third_usd,
+                    config.wager_race_fourth_fifth_usd,
+                )
+            ]
+        return self._embeds.wager_race_table(race, prize_usd=prize_usd)

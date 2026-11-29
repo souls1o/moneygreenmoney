@@ -347,6 +347,7 @@ class JackpotService:
                         player_id,
                         wager.lamports,
                         game_type=GameType.JACKPOT,
+                        wager_usd=wager_usd,
                         session=session,
                     )
                 except Exception:

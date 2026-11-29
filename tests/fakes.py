@@ -987,12 +987,35 @@ class MemoryWagerRaceRepository:
         self.items[race.race_id] = self._clone(race)
         return True
 
-    async def add_wager(self, race_id: str, user_id: str, lamports: int, session=None) -> WagerRaceRecord | None:
+    async def add_wager(
+        self,
+        race_id: str,
+        user_id: str,
+        lamports: int,
+        usd_cents: int = 0,
+        session=None,
+        *,
+        set_usd_cents: dict[str, int] | None = None,
+    ) -> WagerRaceRecord | None:
         race = self.items.get(race_id)
         if race is None or race.status is not WagerRaceStatus.OPEN:
             return None
         race.wagers_lamports[user_id] = int(race.wagers_lamports.get(user_id, 0)) + int(lamports)
+        race.wagers_usd_cents[user_id] = int(race.wagers_usd_cents.get(user_id, 0)) + int(usd_cents)
+        if set_usd_cents:
+            for other_id, cents in set_usd_cents.items():
+                race.wagers_usd_cents[other_id] = int(cents)
         race.version += 1
+        return self._clone(race)
+
+    async def set_prizes(
+        self, race_id: str, prize_usd: list[str], prize_lamports: list[int], session=None
+    ) -> WagerRaceRecord | None:
+        race = self.items.get(race_id)
+        if race is None or race.status is not WagerRaceStatus.OPEN:
+            return None
+        race.prize_usd = list(prize_usd)
+        race.prize_lamports = [int(value) for value in prize_lamports]
         return self._clone(race)
 
     async def set_listing_ref(self, race_id: str, channel_id: str, message_id: str, session=None) -> None:
@@ -1016,6 +1039,7 @@ class MemoryWagerRaceRepository:
         return replace(
             race,
             wagers_lamports=dict(race.wagers_lamports),
+            wagers_usd_cents=dict(race.wagers_usd_cents),
             prize_usd=list(race.prize_usd),
             prize_lamports=list(race.prize_lamports),
             payouts_lamports=dict(race.payouts_lamports),

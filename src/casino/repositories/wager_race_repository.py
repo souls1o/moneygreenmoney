@@ -51,11 +51,45 @@ class WagerRaceRepository(MongoRepository):
         race_id: str,
         user_id: str,
         lamports: int,
+        usd_cents: int = 0,
+        session: AsyncIOMotorClientSession | None = None,
+        *,
+        set_usd_cents: dict[str, int] | None = None,
+    ) -> WagerRaceRecord | None:
+        update: dict[str, object] = {
+            "$inc": {
+                f"wagersLamports.{user_id}": int(lamports),
+                f"wagersUsdCents.{user_id}": int(usd_cents),
+                "version": 1,
+            }
+        }
+        if set_usd_cents:
+            update["$set"] = {
+                f"wagersUsdCents.{other_id}": int(cents) for other_id, cents in set_usd_cents.items()
+            }
+        document = await self.collection.find_one_and_update(
+            {"raceId": race_id, "status": WagerRaceStatus.OPEN.value},
+            update,
+            return_document=ReturnDocument.AFTER,
+            session=session,
+        )
+        return self._mapper.wager_race_from_document(document) if document else None
+
+    async def set_prizes(
+        self,
+        race_id: str,
+        prize_usd: list[str],
+        prize_lamports: list[int],
         session: AsyncIOMotorClientSession | None = None,
     ) -> WagerRaceRecord | None:
         document = await self.collection.find_one_and_update(
             {"raceId": race_id, "status": WagerRaceStatus.OPEN.value},
-            {"$inc": {f"wagersLamports.{user_id}": int(lamports), "version": 1}},
+            {
+                "$set": {
+                    "prizeUsd": list(prize_usd),
+                    "prizeLamports": [int(value) for value in prize_lamports],
+                }
+            },
             return_document=ReturnDocument.AFTER,
             session=session,
         )

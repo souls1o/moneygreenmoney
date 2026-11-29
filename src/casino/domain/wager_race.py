@@ -4,7 +4,6 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 
 from casino.domain.enums import GameType
-from casino.domain.limbo import LIMBO_EDGE, parse_limbo_multiplier
 from casino.errors import ValidationError
 from casino.utils.money import SolAmount
 
@@ -49,28 +48,35 @@ def prize_usd_list(first: Decimal, second: Decimal, third: Decimal, fourth_fifth
     return [first, second, third, fourth_fifth, fourth_fifth]
 
 
-def limbo_qualifying_lamports(wager_lamports: int, target: Decimal | None) -> int:
-    """Count the amount at risk so 1.01x spam cannot farm the race."""
-    if wager_lamports <= 0 or target is None:
-        return 0
-    win_chance = (Decimal("1") - LIMBO_EDGE) / parse_limbo_multiplier(target)
-    lose_chance = Decimal("1") - win_chance
-    if lose_chance <= 0:
-        return 0
-    return int((Decimal(wager_lamports) * lose_chance).to_integral_value(rounding=ROUND_DOWN))
-
-
 def qualifying_lamports(
     wager_lamports: int,
     *,
     game_type: GameType,
     limbo_target: Decimal | None = None,
 ) -> int:
+    del game_type, limbo_target
     if wager_lamports <= 0:
         return 0
-    if game_type is GameType.LIMBO:
-        return limbo_qualifying_lamports(wager_lamports, limbo_target)
     return int(wager_lamports)
+
+
+def usd_cents(value: Decimal) -> int:
+    quantized = Decimal(value).quantize(_PRIZE_TICK, rounding=ROUND_DOWN)
+    if quantized <= 0:
+        return 0
+    return int((quantized * Decimal("100")).to_integral_value(rounding=ROUND_DOWN))
+
+
+def cents_to_usd(cents: int) -> Decimal:
+    return (Decimal(int(cents)) / Decimal("100")).quantize(_PRIZE_TICK, rounding=ROUND_DOWN)
+
+
+def qualifying_usd(wager_usd: Decimal, wager_lamports: int, counted_lamports: int) -> Decimal:
+    if counted_lamports <= 0 or wager_lamports <= 0 or wager_usd <= 0:
+        return Decimal("0")
+    return (Decimal(wager_usd) * Decimal(counted_lamports) / Decimal(wager_lamports)).quantize(
+        _PRIZE_TICK, rounding=ROUND_DOWN
+    )
 
 
 def ranked_entries(wagers: dict[str, int], *, limit: int = RACE_PLACES) -> list[tuple[str, int]]:

@@ -390,6 +390,7 @@ class BaccaratService:
                         player_id,
                         wager.lamports,
                         game_type=GameType.BACCARAT,
+                        wager_usd=wager_usd,
                         session=session,
                     )
                 except Exception:
