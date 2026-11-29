@@ -2047,7 +2047,7 @@ class EmbedFactory:
             )
         return (
             self.builder(
-                "Weekly wager race",
+                "Weekly Wager Race",
                 description=(
                     "Starts every Sunday at 10:00 GMT."
                 ),
