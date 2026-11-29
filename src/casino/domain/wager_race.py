@@ -7,7 +7,7 @@ from casino.domain.enums import GameType
 from casino.errors import ValidationError
 from casino.utils.money import SolAmount
 
-RACE_WEEKDAY = 0
+RACE_WEEKDAY = 6
 RACE_HOUR_GMT = 10
 RACE_PLACES = 5
 _PRIZE_TICK = Decimal("0.01")
@@ -15,12 +15,12 @@ _PRIZE_TICK = Decimal("0.01")
 
 def race_week_start(now: datetime) -> datetime:
     instant = now.astimezone(UTC)
-    monday = datetime(instant.year, instant.month, instant.day, RACE_HOUR_GMT, 0, tzinfo=UTC) - timedelta(
-        days=instant.weekday()
+    start = datetime(instant.year, instant.month, instant.day, RACE_HOUR_GMT, 0, tzinfo=UTC) - timedelta(
+        days=(instant.weekday() - RACE_WEEKDAY) % 7
     )
-    if instant < monday:
-        monday -= timedelta(days=7)
-    return monday
+    if instant < start:
+        start -= timedelta(days=7)
+    return start
 
 
 def race_week_end(starts_at: datetime) -> datetime:

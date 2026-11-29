@@ -2049,10 +2049,7 @@ class EmbedFactory:
             self.builder(
                 "Weekly wager race",
                 description=(
-                    f"**{status}.** Starts every Monday at 10:00 GMT. "
-                    "Prizes come from the house book and are taken from founder and investor equity "
-                    "by ownership share.\n"
-                    "Every game counts the full wager, including Limbo."
+                    "Starts every Sunday at 10:00 GMT."
                 ),
             )
             .persistent()

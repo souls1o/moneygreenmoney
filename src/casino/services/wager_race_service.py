@@ -115,7 +115,7 @@ class WagerRaceService:
         live = await self._races.find_open(guild_id)
         if live is not None and live.starts_at == starts:
             return await self.sync_open_prizes(live)
-        if live is not None and live.ends_at is not None and live.ends_at <= now:
+        if live is not None:
             await self.settle(live.race_id)
         race_id = race_id_for(guild_id, starts)
         existing = await self._races.find_by_id(race_id)

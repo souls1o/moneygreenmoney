@@ -29,15 +29,15 @@ from tests.fakes import (
 )
 
 
-def test_week_starts_monday_10_gmt() -> None:
-    monday_morning = datetime(2026, 11, 23, 9, 0, tzinfo=UTC)
-    assert race_week_start(monday_morning) == datetime(2026, 11, 16, 10, 0, tzinfo=UTC)
-    monday_open = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
-    assert race_week_start(monday_open) == datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
-    sunday = datetime(2026, 11, 22, 18, 0, tzinfo=UTC)
-    start = race_week_start(sunday)
-    assert start == datetime(2026, 11, 16, 10, 0, tzinfo=UTC)
-    assert race_week_end(start) == datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
+def test_week_starts_sunday_10_gmt() -> None:
+    sunday_morning = datetime(2026, 11, 22, 9, 0, tzinfo=UTC)
+    assert race_week_start(sunday_morning) == datetime(2026, 11, 15, 10, 0, tzinfo=UTC)
+    sunday_open = datetime(2026, 11, 22, 10, 0, tzinfo=UTC)
+    assert race_week_start(sunday_open) == datetime(2026, 11, 22, 10, 0, tzinfo=UTC)
+    monday = datetime(2026, 11, 23, 12, 0, tzinfo=UTC)
+    start = race_week_start(monday)
+    assert start == datetime(2026, 11, 22, 10, 0, tzinfo=UTC)
+    assert race_week_end(start) == datetime(2026, 11, 29, 10, 0, tzinfo=UTC)
 
 
 def test_race_counts_full_wager_including_limbo() -> None:
