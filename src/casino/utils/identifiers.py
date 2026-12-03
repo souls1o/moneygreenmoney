@@ -20,6 +20,7 @@ class IdentifierFactory:
         GameType.BACCARAT: "bc",
         GameType.TOWER: "tw",
         GameType.ROCKET: "rk",
+        GameType.HILO: "hl",
     }
     LEDGER_PREFIX = "ld"
     TX_PREFIX = "tx"

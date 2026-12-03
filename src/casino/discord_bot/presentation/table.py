@@ -74,6 +74,7 @@ class GameTablePresenter:
                 or game.is_baccarat()
                 or game.is_tower()
                 or game.is_rocket()
+                or game.is_hilo()
             )
             else await self._create_private_channel(game, creator)
         )
@@ -189,6 +190,32 @@ class GameTablePresenter:
         notice = self._embeds.success(
             "Rocket",
             "The rocket is in this channel. Anyone can watch; only you can fly it.",
+        )
+        try:
+            if interaction.response.is_done():
+                await interaction.edit_original_response(**notice.edit_kwargs())
+            else:
+                await interaction.response.send_message(**notice.send_kwargs(ephemeral=True))
+        except discord.HTTPException:
+            pass
+        notice.stop()
+        return await self._container.games.get(game.game_id)
+
+    async def provision_hilo_interaction(
+        self, game: GameRecord, interaction: discord.Interaction
+    ) -> GameRecord:
+        if game.guild_id:
+            await self._container.games.attach_guild(game.game_id, game.guild_id)
+        channel = interaction.channel
+        if not isinstance(channel, discord.abc.Messageable):
+            raise GameError("This command must be used in a channel.")
+        panel = await self._embeds.hilo_panel(game)
+        posted = await channel.send(**panel.send_kwargs())
+        panel.stop()
+        await self._container.games.attach_listing(game.game_id, str(posted.channel.id), str(posted.id))
+        notice = self._embeds.success(
+            "Hi-lo",
+            "The cards are in this channel. Anyone can watch; only you can guess.",
         )
         try:
             if interaction.response.is_done():
@@ -401,6 +428,36 @@ class GameTablePresenter:
     ) -> GameRecord:
         async with self._dice_lock(game_id):
             game = await self._container.games.rocket_cashout(game_id, player_id)
+            await self.on_resolved(game, interaction=interaction)
+            return game
+
+    async def handle_hilo_guess(
+        self,
+        game_id: str,
+        player_id: str,
+        guess: str,
+        *,
+        interaction: discord.Interaction | None = None,
+    ) -> GameRecord:
+        async with self._dice_lock(game_id):
+            game = await self._container.games.hilo_guess(game_id, player_id, guess)
+            if game.status is GameStatus.COMPLETED:
+                await self.on_resolved(game, interaction=interaction)
+            else:
+                await self._edit_listing(
+                    game, await self._embeds.hilo_panel(game), interaction=interaction
+                )
+            return game
+
+    async def handle_hilo_cashout(
+        self,
+        game_id: str,
+        player_id: str,
+        *,
+        interaction: discord.Interaction | None = None,
+    ) -> GameRecord:
+        async with self._dice_lock(game_id):
+            game = await self._container.games.hilo_cashout(game_id, player_id)
             await self.on_resolved(game, interaction=interaction)
             return game
 
@@ -767,6 +824,65 @@ class GameTablePresenter:
                 await self._refund_unposted(game.game_id, "Rocket redeal failed")
             raise
 
+    async def handle_hilo_redeal(
+        self,
+        source_game_id: str,
+        player_id: str,
+        *,
+        fiat_amount: Decimal | None = None,
+        interaction: discord.Interaction | None = None,
+    ) -> GameRecord:
+        from casino.domain.enums import CoinSide, GameType
+
+        source = await self._container.games.get(source_game_id)
+        if not source.is_hilo() or source.status is not GameStatus.COMPLETED:
+            raise GameError("Start a new round from a finished hi-lo game.")
+        if player_id != source.creator_id:
+            raise GameError("Only the player can start a new round.")
+        modal = getattr(interaction, "type", None) is discord.InteractionType.modal_submit
+        table_message = getattr(interaction, "message", None) if interaction is not None else None
+        if interaction is not None and not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=bool(modal))
+        amount = source.bet_amount_fiat if fiat_amount is None else fiat_amount
+        game = await self._container.games.create_game(
+            player1_id=player_id,
+            fiat_amount=amount,
+            side=CoinSide.HEADS,
+            game_type=GameType.HILO,
+            guild_id=source.guild_id,
+        )
+        posted = False
+        try:
+            if source.guild_id:
+                await self._container.games.attach_guild(game.game_id, source.guild_id)
+            panel = await self._embeds.hilo_panel(game)
+            posted = await self._edit_redeal_table(
+                source, panel, interaction=interaction, table_message=table_message
+            )
+            if not posted:
+                await self._refund_unposted(game.game_id, "Hi-lo table update failed")
+                raise GameError("Could not update hi-lo. Your bet was returned.")
+            channel_id = source.channel_id
+            message_id = source.message_id
+            if table_message is not None:
+                channel_id = str(table_message.channel.id)
+                message_id = str(table_message.id)
+            if channel_id and message_id:
+                await self._container.games.attach_listing(game.game_id, channel_id, message_id)
+                game.channel_id = channel_id
+                game.message_id = message_id
+            if game.status is GameStatus.COMPLETED:
+                await self.on_resolved(game, interaction=interaction)
+            if interaction is not None:
+                await self.send_fairness_lock(interaction, game)
+            return game
+        except GameError:
+            raise
+        except Exception:
+            if not posted:
+                await self._refund_unposted(game.game_id, "Hi-lo redeal failed")
+            raise
+
     async def _animate_baccarat_deal(
         self,
         game: GameRecord,
@@ -913,6 +1029,15 @@ class GameTablePresenter:
         if game.is_rocket():
             await self._edit_listing(
                 game, await self._embeds.rocket_panel(game), interaction=interaction
+            )
+            await self._post_outcomes(game)
+            await self._refresh_provably_fair(game)
+            if self._admin_alerts is not None:
+                await self._admin_alerts.on_game_resolved(game)
+            return
+        if game.is_hilo():
+            await self._edit_listing(
+                game, await self._embeds.hilo_panel(game), interaction=interaction
             )
             await self._post_outcomes(game)
             await self._refresh_provably_fair(game)

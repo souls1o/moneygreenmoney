@@ -44,6 +44,13 @@ from casino.domain.mines import (
     parse_mines_count,
 )
 from casino.domain.target import closest_winners, parse_target_pick
+from casino.domain.hilo import (
+    HILO_MAX_STEPS,
+    hilo_chance,
+    hilo_guess_wins,
+    hilo_payout_lamports,
+    parse_hilo_guess,
+)
 from casino.domain.rocket import (
     ROCKET_STAGES,
     parse_rocket_difficulty,
@@ -149,6 +156,7 @@ class GameService:
             GameType.BACCARAT,
             GameType.TOWER,
             GameType.ROCKET,
+            GameType.HILO,
         }
         if game_type in vs_house_types:
             await self._require_vs_house_bet_cap(bet)
@@ -174,7 +182,14 @@ class GameService:
         parsed_rocket = parse_rocket_difficulty(rocket_difficulty) if game_type is GameType.ROCKET else ""
         if game_type is GameType.ROCKET and not parsed_rocket:
             raise GameError("Choose Easy, Medium, Hard, or Expert.")
-        if game_type not in {GameType.LIMBO, GameType.MINES, GameType.BACCARAT, GameType.TOWER, GameType.ROCKET}:
+        if game_type not in {
+            GameType.LIMBO,
+            GameType.MINES,
+            GameType.BACCARAT,
+            GameType.TOWER,
+            GameType.ROCKET,
+            GameType.HILO,
+        }:
             if target < 1 or target > 21:
                 raise GameError("First-to must be between 1 and 21.")
         first_to = target
@@ -278,6 +293,8 @@ class GameService:
                     await self._start_tower(game, bet, usd_price, session=uow.session)
                 if game_type is GameType.ROCKET:
                     await self._start_rocket(game, bet, usd_price, session=uow.session)
+                if game_type is GameType.HILO:
+                    await self._start_hilo(game, bet, usd_price, session=uow.session)
                 replaced = await self._games.replace(game, session=uow.session)
                 if not replaced:
                     raise GameError("The game could not be stored.")
@@ -1095,6 +1112,7 @@ class GameService:
             or game.is_baccarat()
             or game.is_tower()
             or game.is_rocket()
+            or game.is_hilo()
         ):
             game.auto_flip_at = None
             return
@@ -2619,6 +2637,197 @@ class GameService:
             gameType=game.game_type.value,
             rocketSteps=steps,
             rocketHit=game.rocket_hit,
+        )
+
+    async def hilo_guess(self, game_id: str, player_id: str, guess: str) -> GameRecord:
+        quote = await self._prices.get_quote(allow_stale=True)
+        usd_price = quote.sol_price("USD")
+        with LogContext.bind(userId=player_id, gameId=game_id):
+            async with self._uow.begin() as uow:
+                game = await self._require_active_hilo(game_id, player_id, session=uow.session)
+                side = parse_hilo_guess(guess)
+                if len(game.hilo_guesses) >= HILO_MAX_STEPS:
+                    raise GameError("Cash out this hi-lo run.")
+                if not game.hilo_ranks:
+                    raise GameError("This hi-lo round is missing its card.")
+                current = int(game.hilo_ranks[-1])
+                if hilo_chance(current, side) <= 0:
+                    raise GameError("That guess is impossible on this card.")
+                if not game.server_seed:
+                    raise GameError("This game is missing its server seed.")
+                fair = self._rng.resolve_hilo(
+                    game.server_seed, game.client_seed, game.nonce, len(game.hilo_ranks)
+                )
+                nxt = int(fair.rank)
+                game.hilo_guesses.append(side)
+                game.hilo_ranks.append(nxt)
+                game.hilo_suits.append(int(fair.suit))
+                if not hilo_guess_wins(current, nxt, side):
+                    game.hilo_hit = len(game.hilo_guesses) - 1
+                    await self._complete_hilo(game, usd_price, session=uow.session)
+                else:
+                    extra = self._hilo_profit_delta(
+                        game.bet_amount_lamports,
+                        game.hilo_ranks[:-1],
+                        game.hilo_guesses[:-1],
+                        game.hilo_ranks,
+                        game.hilo_guesses,
+                    )
+                    if extra > 0:
+                        try:
+                            _treasury, house_bet = await self._balances.debit_house_reserve(
+                                amount=SolAmount.from_lamports(extra),
+                                price_usd=usd_price,
+                                description=f"House hi-lo {game.game_id}",
+                                game_id=game.game_id,
+                                session=uow.session,
+                            )
+                        except InsufficientHouseReserveError as exc:
+                            raise GameError(
+                                "The house book does not have enough SOL for that guess."
+                            ) from exc
+                        game.ledger_ids.append(house_bet.entry_id)
+                        game.record_wager(
+                            HOUSE_USER_ID,
+                            game.wager_for(HOUSE_USER_ID).lamports + extra,
+                        )
+                    if len(game.hilo_guesses) >= HILO_MAX_STEPS:
+                        await self._complete_hilo(game, usd_price, session=uow.session)
+                replaced = await self._games.replace(game, session=uow.session)
+                if not replaced:
+                    raise GameError("Hi-lo could not be updated due to a concurrent action.")
+            self._logger.info(
+                "hilo_guess",
+                guess=side,
+                steps=len(game.hilo_guesses),
+                status=game.status.value,
+            )
+        return game
+
+    async def hilo_cashout(self, game_id: str, player_id: str) -> GameRecord:
+        quote = await self._prices.get_quote(allow_stale=True)
+        usd_price = quote.sol_price("USD")
+        with LogContext.bind(userId=player_id, gameId=game_id):
+            async with self._uow.begin() as uow:
+                game = await self._require_active_hilo(game_id, player_id, session=uow.session)
+                if not game.hilo_guesses:
+                    raise GameError("Clear at least one guess before cashing out.")
+                await self._complete_hilo(game, usd_price, session=uow.session)
+                replaced = await self._games.replace(game, session=uow.session)
+                if not replaced:
+                    raise GameError("Hi-lo could not be updated due to a concurrent action.")
+            self._logger.info("hilo_cashout", steps=len(game.hilo_guesses))
+        return game
+
+    async def _require_active_hilo(self, game_id: str, player_id: str, *, session) -> GameRecord:
+        game = await self._games.find_by_id(game_id, session=session)
+        if game is None:
+            raise NotFoundError("That game was not found.")
+        if not game.is_hilo() or game.status is not GameStatus.ACTIVE:
+            raise GameError("This hi-lo round is not in play.")
+        if player_id != game.creator_id:
+            raise GameError("Only the player can play this hi-lo.")
+        return game
+
+    def _hilo_profit_delta(
+        self,
+        bet_lamports: int,
+        old_ranks: list[int],
+        old_guesses: list[str],
+        new_ranks: list[int],
+        new_guesses: list[str],
+    ) -> int:
+        old_profit = max(hilo_payout_lamports(bet_lamports, old_ranks, old_guesses) - bet_lamports, 0)
+        new_profit = max(hilo_payout_lamports(bet_lamports, new_ranks, new_guesses) - bet_lamports, 0)
+        return max(new_profit - old_profit, 0)
+
+    async def _start_hilo(self, game: GameRecord, bet: SolAmount, usd_price: Decimal, *, session) -> None:
+        if not game.server_seed:
+            raise GameError("This game is missing its server seed.")
+        fair = self._rng.resolve_hilo(game.server_seed, game.client_seed, game.nonce, 0)
+        game.house_seat_ids = [HOUSE_USER_ID]
+        game.record_wager(HOUSE_USER_ID, 0)
+        game.hilo_ranks = [int(fair.rank)]
+        game.hilo_suits = [int(fair.suit)]
+        game.hilo_guesses = []
+        game.hilo_hit = None
+        game.ready_ids = [game.creator_id]
+        game.status = GameStatus.ACTIVE
+        game.auto_flip_at = None
+
+    async def _complete_hilo(self, game: GameRecord, usd_price: Decimal, *, session) -> None:
+        bet = SolAmount.from_lamports(game.bet_amount_lamports)
+        reserved = SolAmount.from_lamports(int(game.player_wager_lamports.get(HOUSE_USER_ID, 0)))
+        lost = game.hilo_hit is not None
+        payout = (
+            SolAmount.zero()
+            if lost
+            else SolAmount.from_lamports(
+                hilo_payout_lamports(bet.lamports, game.hilo_ranks, game.hilo_guesses)
+            )
+        )
+        leftover = SolAmount.from_lamports(max(reserved.lamports + bet.lamports - payout.lamports, 0))
+        if not leftover.is_zero():
+            _treasury, take = await self._balances.credit_house_reserve(
+                amount=leftover,
+                entry_type=LedgerEntryType.WIN,
+                transaction_type=TransactionType.WIN,
+                price_usd=usd_price,
+                description=f"Hi-lo house {game.game_id}",
+                game_id=game.game_id,
+                session=session,
+            )
+            game.ledger_ids.append(take.entry_id)
+        if not payout.is_zero():
+            win = await self._balances.credit(
+                user_id=game.creator_id,
+                amount=payout,
+                entry_type=LedgerEntryType.WIN,
+                transaction_type=TransactionType.WIN,
+                price_usd=usd_price,
+                description=f"Hi-lo win {game.game_id}",
+                game_id=game.game_id,
+                won=payout,
+                session=session,
+            )
+            game.ledger_ids.append(win.ledger_entry.entry_id)
+            game.winner_ids = [game.creator_id]
+        else:
+            game.winner_ids = [HOUSE_USER_ID]
+        game.winner_id = game.winner_ids[0]
+        now = self._clock.now()
+        await self._assign_game_number(game, session=session)
+        bet_usd = game.stake_usd() if game.bet_amount_usd > 0 else self._math.sol_to_fiat(bet, usd_price)
+        payout_usd = self._math.sol_to_fiat(payout, usd_price)
+        won = not lost
+        await self._users.apply_game_stats(
+            game.creator_id,
+            wagered=bet,
+            wagered_usd=bet_usd,
+            max_bet_usd=bet_usd,
+            fees_paid=SolAmount.zero(),
+            won=won,
+            won_usd=payout_usd if won else Decimal("0"),
+            now=now,
+            session=session,
+        )
+        await self._record_race_wager(game.creator_id, bet, game, session=session)
+        game.status = GameStatus.COMPLETED
+        game.house_fee_lamports = 0
+        game.house_fee_usd = Decimal("0")
+        game.winner_payout_lamports = payout.lamports
+        game.per_winner_payout_lamports = payout.lamports
+        game.resolved_at = now
+        game.expires_at = None
+        game.auto_flip_at = None
+        self._logger.info(
+            "game_resolved",
+            winnerIds=game.winner_ids,
+            houseFeeLamports=0,
+            payoutLamports=payout.lamports,
+            gameType=game.game_type.value,
+            hiloSteps=len(game.hilo_guesses),
+            hiloHit=game.hilo_hit,
         )
 
     async def _record_race_wager(self, user_id: str, amount: SolAmount, game: GameRecord, *, session) -> None:

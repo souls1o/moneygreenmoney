@@ -195,6 +195,14 @@ class GameRecord:
     rocket_danger: int = -1
     rocket_steps: int = 0
     rocket_hit: int | None = None
+    keno_picks: list[int] = field(default_factory=list)
+    keno_drawn: list[int] = field(default_factory=list)
+    keno_page: int = 0
+    keno_hits: int | None = None
+    hilo_ranks: list[int] = field(default_factory=list)
+    hilo_suits: list[int] = field(default_factory=list)
+    hilo_guesses: list[str] = field(default_factory=list)
+    hilo_hit: int | None = None
 
     @property
     def bet_amount(self) -> SolAmount:
@@ -245,6 +253,12 @@ class GameRecord:
     def is_rocket(self) -> bool:
         return self.game_type is GameType.ROCKET
 
+    def is_keno(self) -> bool:
+        return self.game_type is GameType.KENO
+
+    def is_hilo(self) -> bool:
+        return self.game_type is GameType.HILO
+
     def is_vs_house(self) -> bool:
         return (
             self.is_blackjack()
@@ -253,6 +267,8 @@ class GameRecord:
             or self.is_baccarat()
             or self.is_tower()
             or self.is_rocket()
+            or self.is_keno()
+            or self.is_hilo()
         )
 
     def current_blackjack_hand(self) -> BlackjackHand | None:
@@ -275,6 +291,8 @@ class GameRecord:
             and not self.is_mines()
             and not self.is_tower()
             and not self.is_rocket()
+            and not self.is_keno()
+            and not self.is_hilo()
             and not self.is_baccarat()
             and self.status is GameStatus.ACTIVE
         )
@@ -312,6 +330,8 @@ class GameRecord:
             or self.is_baccarat()
             or self.is_tower()
             or self.is_rocket()
+            or self.is_keno()
+            or self.is_hilo()
         ):
             return "vs House"
         if self.is_jackpot():
@@ -501,6 +521,8 @@ class GameRecord:
             or self.is_baccarat()
             or self.is_tower()
             or self.is_rocket()
+            or self.is_keno()
+            or self.is_hilo()
         ):
             payout = self._vs_house_payout_fiat()
             if self.is_baccarat():
@@ -553,6 +575,8 @@ class GameRecord:
             or self.is_mines()
             or self.is_tower()
             or self.is_rocket()
+            or self.is_keno()
+            or self.is_hilo()
             or self.is_baccarat()
         ):
             return False
@@ -622,7 +646,15 @@ class GuildConfigRecord:
             return self.blackjack_outcomes_channel_id
         if game_type is GameType.TARGET:
             return self.target_outcomes_channel_id
-        if game_type in {GameType.LIMBO, GameType.MINES, GameType.TOWER, GameType.ROCKET, GameType.BACCARAT}:
+        if game_type in {
+            GameType.LIMBO,
+            GameType.MINES,
+            GameType.TOWER,
+            GameType.ROCKET,
+            GameType.KENO,
+            GameType.HILO,
+            GameType.BACCARAT,
+        }:
             return self.blackjack_outcomes_channel_id
         if game_type is GameType.JACKPOT:
             return self.jackpot_history_channel_id
@@ -635,7 +667,15 @@ class GuildConfigRecord:
             return None
         if game_type is GameType.TARGET:
             return None
-        if game_type in {GameType.LIMBO, GameType.MINES, GameType.TOWER, GameType.ROCKET, GameType.BACCARAT}:
+        if game_type in {
+            GameType.LIMBO,
+            GameType.MINES,
+            GameType.TOWER,
+            GameType.ROCKET,
+            GameType.KENO,
+            GameType.HILO,
+            GameType.BACCARAT,
+        }:
             return None
         return self.open_coinflip_channel_id or self.open_games_channel_id
 

@@ -94,6 +94,20 @@ class FairRocket:
 
 
 @dataclass(frozen=True, slots=True)
+class FairKeno:
+    digest: str
+    drawn: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FairHilo:
+    digest: str
+    rank: int
+    suit: int
+    index: int
+
+
+@dataclass(frozen=True, slots=True)
 class FairTarget:
     digest: str
     value: int
@@ -298,6 +312,39 @@ class ProvablyFairService:
             samples.append(int(digest[:8], 16) % span)
         danger = min(samples) if samples else 0
         return FairRocket(digest=digest, danger=int(danger), samples=tuple(samples))
+
+    def resolve_keno(
+        self,
+        server_seed: str,
+        client_seed: str,
+        nonce: int,
+        *,
+        spots: int = 40,
+        draw: int = 10,
+    ) -> FairKeno:
+        remaining = list(range(1, int(spots) + 1))
+        drawn: list[int] = []
+        digest = ""
+        count = min(max(int(draw), 0), len(remaining))
+        for index in range(count):
+            digest = hmac.new(
+                server_seed.encode("utf-8"),
+                f"{client_seed}:{nonce}:keno:{index}".encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            pick = int(digest[:8], 16) % len(remaining)
+            drawn.append(remaining.pop(pick))
+        return FairKeno(digest=digest, drawn=tuple(sorted(drawn)))
+
+    def resolve_hilo(self, server_seed: str, client_seed: str, nonce: int, index: int = 0) -> FairHilo:
+        digest = hmac.new(
+            server_seed.encode("utf-8"),
+            f"{client_seed}:{nonce}:hilo:{int(index)}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        rank = int(digest[:8], 16) % 13 + 1
+        suit = int(digest[8:16], 16) % 4
+        return FairHilo(digest=digest, rank=rank, suit=suit, index=int(index))
 
     def resolve_jackpot(
         self,

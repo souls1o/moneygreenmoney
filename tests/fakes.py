@@ -573,6 +573,14 @@ class MemoryGameRepository:
             rocket_danger=game.rocket_danger,
             rocket_steps=game.rocket_steps,
             rocket_hit=game.rocket_hit,
+            keno_picks=list(game.keno_picks),
+            keno_drawn=list(game.keno_drawn),
+            keno_page=game.keno_page,
+            keno_hits=game.keno_hits,
+            hilo_ranks=list(game.hilo_ranks),
+            hilo_suits=list(game.hilo_suits),
+            hilo_guesses=list(game.hilo_guesses),
+            hilo_hit=game.hilo_hit,
         )
 
 

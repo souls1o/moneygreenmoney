@@ -17,6 +17,13 @@ from casino.domain.baccarat import BaccaratSide, baccarat_total
 from casino.domain.blackjack import BlackjackAction, BlackjackOutcome, hand_total
 from casino.domain.limbo import LIMBO_START, format_limbo_multiplier
 from casino.domain.mines import MINES_TILES, format_mines_multiplier, mines_multiplier
+from casino.domain.hilo import (
+    format_hilo_multiplier,
+    hilo_card_label,
+    hilo_chance,
+    hilo_next_multiplier,
+    hilo_settled_multiplier,
+)
 from casino.domain.rocket import (
     ROCKET_STAGES,
     format_rocket_multiplier,
@@ -192,6 +199,8 @@ class EmbedFactory:
             return self.tower_table(game)
         if game.is_rocket():
             return self.rocket_table(game)
+        if game.is_hilo():
+            return self.hilo_table(game)
         if game.is_target():
             return self.target_table(game)
         mode_label = self._mode_label(game)
@@ -716,6 +725,97 @@ class EmbedFactory:
             "disabled": not (playing and stage == steps),
         }
 
+    async def hilo_panel(self, game: GameRecord) -> CasinoPanel:
+        return self.hilo_table(game, balance_text=await self._blackjack_balance_line(game))
+
+    def hilo_table(
+        self,
+        game: GameRecord,
+        *,
+        actions: bool = True,
+        balance_text: str = "",
+        history: bool = False,
+    ) -> CasinoPanel:
+        playing = game.status is GameStatus.ACTIVE
+        finished = game.status is GameStatus.COMPLETED
+        ranks = [int(rank) for rank in game.hilo_ranks]
+        suits = [int(suit) for suit in game.hilo_suits]
+        guesses = [str(guess) for guess in game.hilo_guesses]
+        current_rank = ranks[-1] if ranks else 7
+        current_suit = suits[-1] if suits else 0
+        current = hilo_card_label(current_rank, current_suit)
+        multiplier = format_hilo_multiplier(
+            hilo_settled_multiplier(ranks, guesses, game.hilo_hit if finished else None)
+        )
+        steps = len(guesses)
+        path: list[str] = []
+        for index, rank in enumerate(ranks):
+            suit = suits[index] if index < len(suits) else 0
+            label = hilo_card_label(rank, suit)
+            if index < len(guesses):
+                mark = "↑" if guesses[index] == "high" else "↓"
+                path.append(f"{label}{mark}")
+            else:
+                path.append(f"**{label}**")
+        lines = [
+            f"{self._mention(game.creator_id)} · **{current}** · **{multiplier}x** · {steps} guess{'es' if steps != 1 else ''}"
+        ]
+        if path:
+            lines.append(" ".join(path))
+        if finished:
+            change = self._player_balance_change(game, game.creator_id)
+            if game.hilo_hit is not None:
+                lines.append(f"Wrong guess.  {change}")
+            else:
+                lines.append(f"Cashed out.  {change}")
+        if balance_text:
+            lines.append(balance_text)
+        title = self._vs_house_title(game, "Hi-lo") if history and finished else "Hi-lo"
+        builder = self.builder(title, description="\n".join(lines)).persistent()
+        builder.field("Wager", self._wager_usd(game)).divider()
+        if actions and playing:
+            high_ok = hilo_chance(current_rank, "high") > 0
+            low_ok = hilo_chance(current_rank, "low") > 0
+            high_label = "↑"
+            low_label = "↓"
+            if high_ok:
+                high_label = f"↑ {format_hilo_multiplier(hilo_next_multiplier(ranks, guesses, 'high'))}x"
+            if low_ok:
+                low_label = f"↓ {format_hilo_multiplier(hilo_next_multiplier(ranks, guesses, 'low'))}x"
+            builder.button(
+                high_label,
+                style=discord.ButtonStyle.success,
+                custom_id=self._ids.hilo_high(game.game_id),
+                disabled=not high_ok,
+            ).button(
+                low_label,
+                style=discord.ButtonStyle.danger,
+                custom_id=self._ids.hilo_low(game.game_id),
+                disabled=not low_ok,
+            ).button(
+                "Cash out",
+                style=discord.ButtonStyle.primary,
+                custom_id=self._ids.hilo_cashout(game.game_id),
+                disabled=steps <= 0,
+            )
+        elif actions and finished:
+            builder.button(
+                "Repeat",
+                style=discord.ButtonStyle.success,
+                custom_id=self._ids.hilo_new(game.game_id),
+            ).button(
+                "Change Bet",
+                style=discord.ButtonStyle.secondary,
+                custom_id=self._ids.hilo_bet(game.game_id),
+            )
+        elif actions is False and finished:
+            builder.button(
+                "Verify",
+                style=discord.ButtonStyle.secondary,
+                custom_id=self._ids.verify_game(game.game_id),
+            )
+        return builder.build()
+
     def jackpot_table(self, jackpot: JackpotRecord, *, history: bool = False) -> CasinoPanel:
         from casino.domain.jackpot import max_join_lamports, win_chance
 
@@ -1095,6 +1195,8 @@ class EmbedFactory:
             return self.tower_table(game, actions=False, history=True)
         if game.is_rocket():
             return self.rocket_table(game, actions=False, history=True)
+        if game.is_hilo():
+            return self.hilo_table(game, actions=False, history=True)
         if game.is_target():
             return self.target_table(game)
         title = self._game_title(game)
@@ -1192,7 +1294,7 @@ class EmbedFactory:
         builder = self.builder(
             "Provably Fair",
             description=(
-                "Blackjack, limbo, mines, baccarat, tower, and rocket lock `SHA256(server_seed)` on your account **before** "
+                "Blackjack, limbo, mines, baccarat, tower, rocket, and hi-lo lock `SHA256(server_seed)` on your account **before** "
                 "the next bet. Your client seed is yours — randomize it in `/settings` any time "
                 "before you play. After the round, Verify reveals the server seed so SHA-256 must "
                 "match the hash you already had.\n\n"
@@ -1210,6 +1312,7 @@ class EmbedFactory:
                 "• **Baccarat** — HMAC of `clientSeed:nonce:shoe:drawIndex` deals Player then Banker cards.\n"
                 "• **Tower** — HMAC of `clientSeed:nonce:tower:floorIndex` plants the bomb on each floor.\n"
                 "• **Rocket** — HMAC of `clientSeed:nonce:rocket:drawIndex` places the fail stage.\n"
+                "• **Hi-lo** — HMAC of `clientSeed:nonce:hilo:cardIndex` picks rank and suit.\n"
                 "• **Target** — paste nonce as `gameNonce:target:0` for the draw (1–999). "
                 "House picks use `gameNonce:target:1`."
             ),
@@ -1232,6 +1335,8 @@ class EmbedFactory:
             return self._tower_fair(game, revealed)
         if game.is_rocket():
             return self._rocket_fair(game, revealed)
+        if game.is_hilo():
+            return self._hilo_fair(game, revealed)
         if game.is_target():
             return self._target_fair(game, revealed)
         return self._coinflip_fair(game, revealed)
@@ -1454,6 +1559,11 @@ class EmbedFactory:
         if game.is_rocket():
             difficulty = game.rocket_difficulty.title() if game.rocket_difficulty else "Rocket"
             return f"Rocket {difficulty} vs House"
+        if game.is_hilo():
+            multi = format_hilo_multiplier(
+                hilo_settled_multiplier(game.hilo_ranks, game.hilo_guesses, game.hilo_hit)
+            )
+            return f"Hi-lo {multi}x vs House"
         if game.is_blackjack():
             return "Blackjack vs House"
         if game.is_jackpot():
@@ -1689,6 +1799,8 @@ class EmbedFactory:
                     "The **5×5** board posts in the channel so others can watch; only you can click. "
                     "Open gems, then **Cash out**. Hit a mine and you lose. "
                     "Odds include a **3%** house edge. No extra 3% game fee.\n"
+                    "**Hi-lo** — `/hilo <amount>` vs the house. Guess **higher** or **lower** than the card. "
+                    "Same rank loses. Ace has no lower; King has no higher. Stacked **3%** edge. No extra 3% game fee.\n"
                     "**Target** — `/target <amount>` opens a table in the channel you used. Set **1v1 / 1v1v1 / 1v1v1v1**, "
                     "then **Create table**. Players **Lock number** (1–999). Closest to the HMAC draw wins. "
                     "If everyone is equally close, it's a push; if a subset ties closest, they split.\n"
@@ -1702,9 +1814,9 @@ class EmbedFactory:
                 "Fees",
                 (
                     f"PvP games take **{fee} of the total pot** when they resolve. "
-                    "Blackjack and baccarat have no extra game fee. Limbo and mines put a 3% edge in the odds. "
+                    "Blackjack and baccarat have no extra game fee. Limbo, mines, tower, rocket, and hi-lo put a 3% edge in the odds. "
                     f"Minimum bet is **{min_bet}**. There is no player vs player max. "
-                    "Blackjack, limbo, mines, and baccarat max bet is **10% of the house book**. "
+                    "House games max bet is **10% of the house book**. "
                     "House-bot exposure on coinflip and dice is also **10% of the house book** per table."
                 ),
             )
@@ -2624,6 +2736,43 @@ class EmbedFactory:
             .field("Game nonce", str(game.nonce))
             .divider()
             .field("Fail stage", danger)
+            .button("Open verifier", url=self._container.settings.verify_page_url())
+            .build()
+        )
+
+    def _hilo_fair(self, game: GameRecord, revealed: bool) -> CasinoPanel:
+        seed = f"`{game.server_seed}`" if revealed and game.server_seed else "Hidden until the round completes"
+        cards = (
+            " ".join(
+                hilo_card_label(rank, game.hilo_suits[index] if index < len(game.hilo_suits) else 0)
+                for index, rank in enumerate(game.hilo_ranks)
+            )
+            if revealed and game.hilo_ranks
+            else "Hidden"
+        )
+        description = (
+            f"**{self._game_title(game)}** — higher or lower, ranks A–K.\n\n"
+            "**What each number means**\n"
+            "• **Server seed hash** — shown when the round starts.\n"
+            "• **Server seed** — revealed when the round ends.\n"
+            "• **Client seed** — your `/settings` client seed for this round.\n"
+            "• **Game nonce** — this round's counter.\n\n"
+            "**How to replay the cards**\n"
+            f"HMAC-SHA256(server_seed, `{game.client_seed}:{game.nonce}:hilo:cardIndex`). "
+            "First 8 hex characters `mod 13 + 1` is rank. Next 8 hex `mod 4` is suit."
+        )
+        return (
+            self.builder("Provably fair check", description=description)
+            .divider()
+            .field("Server seed hash", f"`{game.server_seed_hash}`")
+            .divider()
+            .field("Server seed", seed)
+            .divider()
+            .field("Client seed", self._client_seed_display(game))
+            .divider()
+            .field("Game nonce", str(game.nonce))
+            .divider()
+            .field("Cards", cards)
             .button("Open verifier", url=self._container.settings.verify_page_url())
             .build()
         )

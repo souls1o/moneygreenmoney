@@ -19,6 +19,7 @@ from casino.discord_bot.presentation.modals import (
     MinesBetModal,
     TowerBetModal,
     RocketBetModal,
+    HiloBetModal,
     TargetPickModal,
     TicketCloseModal,
     TicketCreateModal,
@@ -68,11 +69,14 @@ class ComponentRouterCog(commands.Cog):
                 "mn:",
                 "tw:",
                 "rk:",
+                "hl:",
             )
         )
         if not handled:
             return
         try:
+            if not self._opens_modal(custom_id) and not interaction.response.is_done():
+                await interaction.response.defer()
             if custom_id == self._ids.DEPOSIT:
                 await self._on_deposit(interaction)
             elif custom_id == self._ids.WITHDRAW:
@@ -165,6 +169,18 @@ class ComponentRouterCog(commands.Cog):
                 await interaction.response.send_modal(
                     RocketBetModal(self._container, self._embeds, self._errors, game_id)
                 )
+            elif (game_id := self._ids.parse_hilo_high(custom_id)):
+                await self._on_hilo_guess(interaction, game_id, "high")
+            elif (game_id := self._ids.parse_hilo_low(custom_id)):
+                await self._on_hilo_guess(interaction, game_id, "low")
+            elif (game_id := self._ids.parse_hilo_cashout(custom_id)):
+                await self._on_hilo_cashout(interaction, game_id)
+            elif (game_id := self._ids.parse_hilo_new(custom_id)):
+                await self._on_hilo_new(interaction, game_id)
+            elif (game_id := self._ids.parse_hilo_bet(custom_id)):
+                await interaction.response.send_modal(
+                    HiloBetModal(self._container, self._embeds, self._errors, game_id)
+                )
             elif (target := self._ids.parse_blackjack(custom_id)):
                 await self._on_blackjack(interaction, target.game_id, target.action)
             elif (rain_id := self._ids.parse_rain_join(custom_id)):
@@ -188,6 +204,23 @@ class ComponentRouterCog(commands.Cog):
             self._logger.exception("component_failed", customId=custom_id)
             await self._send_panel(interaction, self._errors.panel_for(exc), ephemeral=True)
 
+    def _opens_modal(self, custom_id: str) -> bool:
+        if custom_id in {self._ids.VERIFY_ENTER, self._ids.PF_CHECK, self._ids.WITHDRAW, self._ids.TICKET_TOPIC}:
+            return True
+        return bool(
+            self._ids.parse_target_lock(custom_id)
+            or self._ids.parse_blackjack_bet(custom_id)
+            or self._ids.parse_limbo_bet(custom_id)
+            or self._ids.parse_mines_bet(custom_id)
+            or self._ids.parse_tower_bet(custom_id)
+            or self._ids.parse_rocket_bet(custom_id)
+            or self._ids.parse_hilo_bet(custom_id)
+            or self._ids.parse_house_baccarat_bet(custom_id)
+            or self._ids.parse_baccarat_bet(custom_id)
+            or self._ids.parse_jackpot_join(custom_id)
+            or self._ids.parse_ticket_close(custom_id)
+        )
+
     async def _send_panel(
         self,
         interaction: discord.Interaction,
@@ -207,29 +240,27 @@ class ComponentRouterCog(commands.Cog):
 
     async def _on_verify_start(self, interaction: discord.Interaction) -> None:
         if interaction.guild is None or not isinstance(interaction.user, discord.Member):
-            await interaction.response.send_message(
-                **self._embeds.error("Verify in the server.").send_kwargs(ephemeral=True)
-            )
+            await self._send_panel(interaction, self._embeds.error("Verify in the server."), ephemeral=True)
             return
         await self._container.rate_limits.enforce(f"verify:{interaction.user.id}")
         config = await self._container.guild_configs.get(str(interaction.guild.id))
         role = interaction.guild.get_role(int(config.member_role_id)) if config.member_role_id else None
         if role is None:
-            await interaction.response.send_message(
-                **self._embeds.error("Verification is not configured. Ask an admin.").send_kwargs(ephemeral=True)
+            await self._send_panel(
+                interaction,
+                self._embeds.error("Verification is not configured. Ask an admin."),
+                ephemeral=True,
             )
             return
         if role in interaction.user.roles:
-            await interaction.response.send_message(
-                **self._embeds.success("Already verified", "You already have the Member role.").send_kwargs(
-                    ephemeral=True
-                )
+            await self._send_panel(
+                interaction,
+                self._embeds.success("Already verified", "You already have the Member role."),
+                ephemeral=True,
             )
             return
         code = self._container.verification.issue(str(interaction.guild.id), str(interaction.user.id))
-        await interaction.response.send_message(
-            **self._embeds.verify_challenge(code).send_kwargs(ephemeral=True)
-        )
+        await self._send_panel(interaction, self._embeds.verify_challenge(code), ephemeral=True)
 
     async def _on_deposit(self, interaction: discord.Interaction) -> None:
         if not interaction.response.is_done():
@@ -258,17 +289,15 @@ class ComponentRouterCog(commands.Cog):
     async def _on_currency(self, interaction: discord.Interaction) -> None:
         values = (interaction.data or {}).get("values") or []
         if not values:
-            await interaction.response.send_message(
-                **self._embeds.error("Select a currency.").send_kwargs(ephemeral=True)
-            )
+            await self._send_panel(interaction, self._embeds.error("Select a currency."), ephemeral=True)
             return
         user = await self._container.settings_service.update_currency(
             str(interaction.user.id), str(values[0])
         )
-        await interaction.response.send_message(
-            **self._embeds.success("Currency updated", f"Bets will use **{user.display_currency}**.").send_kwargs(
-                ephemeral=True
-            )
+        await self._send_panel(
+            interaction,
+            self._embeds.success("Currency updated", f"Bets will use **{user.display_currency}**."),
+            ephemeral=True,
         )
 
     async def _on_join(
@@ -277,7 +306,8 @@ class ComponentRouterCog(commands.Cog):
         game_id: str,
         side: CoinSide | None,
     ) -> None:
-        await interaction.response.defer(ephemeral=True)
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
         with LogContext.bind(userId=str(interaction.user.id), gameId=game_id):
             game = await self._container.games.join_game(game_id, str(interaction.user.id), side)
             await self._tables().on_seat_taken(game, interaction.user, interaction=interaction)
@@ -292,7 +322,8 @@ class ComponentRouterCog(commands.Cog):
                 await self._tables().on_dice_started(game)
 
     async def _on_ready(self, interaction: discord.Interaction, game_id: str) -> None:
-        await interaction.response.defer(ephemeral=True)
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
         with LogContext.bind(userId=str(interaction.user.id), gameId=game_id):
             game = await self._container.games.mark_ready(game_id, str(interaction.user.id))
             if game.is_awaiting_settlement() or game.status is GameStatus.COMPLETED:
@@ -307,7 +338,8 @@ class ComponentRouterCog(commands.Cog):
             await self._tables().on_lobby_changed(game, interaction=interaction)
 
     async def _on_call_bot(self, interaction: discord.Interaction, game_id: str) -> None:
-        await interaction.response.defer(ephemeral=True)
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
         with LogContext.bind(userId=str(interaction.user.id), gameId=game_id):
             game = await self._container.games.call_bot(game_id, str(interaction.user.id))
             if game.is_awaiting_settlement() or game.status is GameStatus.COMPLETED:
@@ -320,12 +352,11 @@ class ComponentRouterCog(commands.Cog):
 
     async def _on_verify_game(self, interaction: discord.Interaction, game_id: str) -> None:
         game = await self._container.games.get(game_id)
-        await interaction.response.send_message(
-            **self._embeds.provably_fair(game).send_kwargs(ephemeral=True)
-        )
+        await self._send_panel(interaction, self._embeds.provably_fair(game), ephemeral=True)
 
     async def _on_rerun(self, interaction: discord.Interaction, game_id: str) -> None:
-        await interaction.response.defer(ephemeral=True)
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
         with LogContext.bind(userId=str(interaction.user.id), gameId=game_id):
             rematch = await self._container.games.start_rematch(game_id, str(interaction.user.id))
             await self._tables().on_rematch_opened(rematch)
@@ -344,7 +375,8 @@ class ComponentRouterCog(commands.Cog):
             )
 
     async def _on_accept_rematch(self, interaction: discord.Interaction, game_id: str) -> None:
-        await interaction.response.defer(ephemeral=True)
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
         with LogContext.bind(userId=str(interaction.user.id), gameId=game_id):
             game = await self._container.games.accept_rematch(game_id, str(interaction.user.id))
             await self._tables().on_seat_taken(game, interaction.user, interaction=interaction)
@@ -354,7 +386,8 @@ class ComponentRouterCog(commands.Cog):
             await self._tables().send_fairness_lock(interaction, game)
 
     async def _on_decline_rematch(self, interaction: discord.Interaction, game_id: str) -> None:
-        await interaction.response.defer(ephemeral=True)
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
         with LogContext.bind(userId=str(interaction.user.id), gameId=game_id):
             game = await self._container.games.decline_rematch(game_id, str(interaction.user.id))
             await self._send_panel(
@@ -368,7 +401,8 @@ class ComponentRouterCog(commands.Cog):
             await self._tables().on_table_cleared(game, interaction=interaction)
 
     async def _on_leave(self, interaction: discord.Interaction, game_id: str) -> None:
-        await interaction.response.defer(ephemeral=True)
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
         player_id = str(interaction.user.id)
         game = await self._container.games.leave_game(game_id, player_id)
         emptied = game.status is GameStatus.CANCELLED or not game.human_player_ids()
@@ -384,7 +418,8 @@ class ComponentRouterCog(commands.Cog):
             await self._tables().on_player_left(game, interaction.user, interaction=interaction)
 
     async def _on_cancel(self, interaction: discord.Interaction, game_id: str) -> None:
-        await interaction.response.defer(ephemeral=True)
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
         game = await self._container.games.cancel_game(game_id, str(interaction.user.id))
         await self._send_panel(interaction, self._embeds.cancelled_game(game), ephemeral=True)
         await self._tables().on_cancelled(game, interaction=interaction)
@@ -479,6 +514,24 @@ class ComponentRouterCog(commands.Cog):
                 game_id, str(interaction.user.id), interaction=interaction
             )
 
+    async def _on_hilo_guess(self, interaction: discord.Interaction, game_id: str, guess: str) -> None:
+        with LogContext.bind(userId=str(interaction.user.id), gameId=game_id):
+            await self._tables().handle_hilo_guess(
+                game_id, str(interaction.user.id), guess, interaction=interaction
+            )
+
+    async def _on_hilo_cashout(self, interaction: discord.Interaction, game_id: str) -> None:
+        with LogContext.bind(userId=str(interaction.user.id), gameId=game_id):
+            await self._tables().handle_hilo_cashout(
+                game_id, str(interaction.user.id), interaction=interaction
+            )
+
+    async def _on_hilo_new(self, interaction: discord.Interaction, game_id: str) -> None:
+        with LogContext.bind(userId=str(interaction.user.id), gameId=game_id):
+            await self._tables().handle_hilo_redeal(
+                game_id, str(interaction.user.id), interaction=interaction
+            )
+
     async def _on_baccarat_bet(self, interaction: discord.Interaction, baccarat_id: str, side) -> None:
         table = await self._container.baccarat.get(baccarat_id)
         if not table.is_open():
@@ -516,7 +569,8 @@ class ComponentRouterCog(commands.Cog):
         )
 
     async def _on_rain_join(self, interaction: discord.Interaction, rain_id: str) -> None:
-        await interaction.response.defer(ephemeral=True)
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
         with LogContext.bind(userId=str(interaction.user.id), rainId=rain_id):
             statuses = await self._rain_custom_statuses(interaction)
             user_id = str(interaction.user.id)
@@ -548,10 +602,10 @@ class ComponentRouterCog(commands.Cog):
     async def _on_history(self, interaction: discord.Interaction, user_id: str, page: int) -> None:
         page_size = 10
         games, total = await self._container.games.history_for(user_id, page=page, limit=page_size)
-        await interaction.response.send_message(
-            **self._embeds.history(user_id, games, page, total=total, page_size=page_size).send_kwargs(
-                ephemeral=True
-            )
+        await self._send_panel(
+            interaction,
+            self._embeds.history(user_id, games, page, total=total, page_size=page_size),
+            ephemeral=True,
         )
 
     async def _rain_custom_statuses(self, interaction: discord.Interaction) -> tuple[str, ...]:

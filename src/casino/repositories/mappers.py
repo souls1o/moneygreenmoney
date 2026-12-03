@@ -198,6 +198,14 @@ class DocumentMapper:
             "rocketDanger": int(game.rocket_danger),
             "rocketSteps": int(game.rocket_steps),
             "rocketHit": game.rocket_hit,
+            "kenoPicks": [int(spot) for spot in game.keno_picks],
+            "kenoDrawn": [int(spot) for spot in game.keno_drawn],
+            "kenoPage": int(game.keno_page),
+            "kenoHits": game.keno_hits,
+            "hiloRanks": [int(rank) for rank in game.hilo_ranks],
+            "hiloSuits": [int(suit) for suit in game.hilo_suits],
+            "hiloGuesses": [str(guess) for guess in game.hilo_guesses],
+            "hiloHit": game.hilo_hit,
         }
 
     def game_from_document(self, document: dict[str, Any]) -> GameRecord:
@@ -312,6 +320,14 @@ class DocumentMapper:
                 if document.get("chickenHit") is not None
                 else None
             ),
+            keno_picks=[int(spot) for spot in (document.get("kenoPicks") or [])],
+            keno_drawn=[int(spot) for spot in (document.get("kenoDrawn") or [])],
+            keno_page=int(document.get("kenoPage") or 0),
+            keno_hits=int(document["kenoHits"]) if document.get("kenoHits") is not None else None,
+            hilo_ranks=[int(rank) for rank in (document.get("hiloRanks") or [])],
+            hilo_suits=[int(suit) for suit in (document.get("hiloSuits") or [])],
+            hilo_guesses=[str(guess) for guess in (document.get("hiloGuesses") or [])],
+            hilo_hit=int(document["hiloHit"]) if document.get("hiloHit") is not None else None,
         )
 
     def _blackjack_card_to_document(self, card: BlackjackCard) -> dict[str, Any]:

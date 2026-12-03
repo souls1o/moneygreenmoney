@@ -83,6 +83,11 @@ class ComponentIdCodec:
     RK_CASH = "rk:cash:"
     RK_NEW = "rk:new:"
     RK_BET = "rk:bet:"
+    HL_HIGH = "hl:h:"
+    HL_LOW = "hl:l:"
+    HL_CASH = "hl:cash:"
+    HL_NEW = "hl:new:"
+    HL_BET = "hl:bet:"
 
     def join(self, game_id: str) -> str:
         return f"{self.JOIN}{game_id}"
@@ -382,6 +387,36 @@ class ComponentIdCodec:
 
     def parse_rocket_bet(self, custom_id: str) -> str | None:
         return custom_id[len(self.RK_BET) :] if custom_id.startswith(self.RK_BET) else None
+
+    def hilo_high(self, game_id: str) -> str:
+        return f"{self.HL_HIGH}{game_id}"
+
+    def hilo_low(self, game_id: str) -> str:
+        return f"{self.HL_LOW}{game_id}"
+
+    def hilo_cashout(self, game_id: str) -> str:
+        return f"{self.HL_CASH}{game_id}"
+
+    def hilo_new(self, game_id: str) -> str:
+        return f"{self.HL_NEW}{game_id}"
+
+    def hilo_bet(self, game_id: str) -> str:
+        return f"{self.HL_BET}{game_id}"
+
+    def parse_hilo_high(self, custom_id: str) -> str | None:
+        return custom_id[len(self.HL_HIGH) :] if custom_id.startswith(self.HL_HIGH) else None
+
+    def parse_hilo_low(self, custom_id: str) -> str | None:
+        return custom_id[len(self.HL_LOW) :] if custom_id.startswith(self.HL_LOW) else None
+
+    def parse_hilo_cashout(self, custom_id: str) -> str | None:
+        return custom_id[len(self.HL_CASH) :] if custom_id.startswith(self.HL_CASH) else None
+
+    def parse_hilo_new(self, custom_id: str) -> str | None:
+        return custom_id[len(self.HL_NEW) :] if custom_id.startswith(self.HL_NEW) else None
+
+    def parse_hilo_bet(self, custom_id: str) -> str | None:
+        return custom_id[len(self.HL_BET) :] if custom_id.startswith(self.HL_BET) else None
 
     def parse_history(self, custom_id: str) -> HistoryTarget | None:
         if not custom_id.startswith(self.HISTORY):

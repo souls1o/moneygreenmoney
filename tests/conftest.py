@@ -92,6 +92,8 @@ class FixedRandomService:
         mines: list | None = None,
         tower: list | None = None,
         rocket: int | None = None,
+        keno: list[int] | None = None,
+        hilo: list[tuple[int, int]] | None = None,
     ) -> None:
         self._side = side
         self._dice_pairs = dice_pairs
@@ -102,6 +104,8 @@ class FixedRandomService:
         self._mines = mines
         self._tower = tower
         self._rocket = rocket
+        self._keno = keno
+        self._hilo = hilo
         self._nonce_seq = 0
 
     def commit(self) -> FairCommitment:
@@ -166,6 +170,27 @@ class FixedRandomService:
 
         danger = 0 if self._rocket is None else int(self._rocket)
         return FairRocket(digest="fixed-rocket", danger=danger, samples=(danger,))
+
+    def resolve_keno(
+        self,
+        server_seed: str,
+        client_seed: str,
+        nonce: int,
+        *,
+        spots: int = 40,
+        draw: int = 10,
+    ):
+        from casino.utils.rng import FairKeno
+
+        drawn = tuple(self._keno or list(range(1, int(draw) + 1)))
+        return FairKeno(digest="fixed-keno", drawn=drawn)
+
+    def resolve_hilo(self, server_seed: str, client_seed: str, nonce: int, index: int = 0):
+        from casino.utils.rng import FairHilo
+
+        cards = self._hilo or [(7, 0), (12, 1), (2, 2)]
+        rank, suit = cards[int(index) % len(cards)]
+        return FairHilo(digest="fixed-hilo", rank=int(rank), suit=int(suit), index=int(index))
 
     def resolve_baccarat(self, server_seed: str, client_seed: str, nonce: int):
         from casino.domain.baccarat import deal_baccarat_from_cards
