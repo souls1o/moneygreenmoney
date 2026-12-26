@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
-from casino.domain.enums import BaccaratStatus, GameStatus, JackpotStatus, TransactionType
+from casino.domain.enums import BaccaratStatus, GameStatus, JackpotStatus, TransactionType, WagerRaceStatus
 from casino.domain.investor import equity_lamports
 from casino.domain.records import (
     GameRecord,
@@ -16,6 +16,7 @@ from casino.domain.records import (
     JackpotRecord,
     TimeframeStats,
     TransactionRecord,
+    WagerRaceRecord,
     is_house_seat,
 )
 from casino.logging.logger import get_logger
@@ -24,6 +25,7 @@ from casino.repositories.house_repository import HouseRepository
 from casino.repositories.baccarat_repository import BaccaratRepository
 from casino.repositories.jackpot_repository import JackpotRepository
 from casino.repositories.transaction_repository import TransactionRepository
+from casino.repositories.wager_race_repository import WagerRaceRepository
 from casino.services.price_service import PriceService
 from casino.solana_client.rpc import SolanaRpcGateway
 from casino.utils.clock import Clock, DateTimeNormalizer
@@ -64,6 +66,7 @@ class HouseStatsCalculator:
         jackpots: Sequence[JackpotRecord] = (),
         baccarats: Sequence[BaccaratRecord] = (),
         transactions: Sequence[TransactionRecord] = (),
+        wager_races: Sequence[WagerRaceRecord] = (),
     ) -> HouseStatsReport:
         aware_now = self._require_utc(now)
         pool = treasury.pool_shares()
@@ -81,7 +84,13 @@ class HouseStatsCalculator:
             sol_price_usd=sol_price_usd,
             timeframes=tuple(
                 self.for_window(
-                    games, jackpots, transactions, window=window, now=aware_now, baccarats=baccarats
+                    games,
+                    jackpots,
+                    transactions,
+                    window=window,
+                    now=aware_now,
+                    baccarats=baccarats,
+                    wager_races=wager_races,
                 )
                 for window in windows
             ),
@@ -100,6 +109,7 @@ class HouseStatsCalculator:
         window: HouseStatWindow,
         now: datetime,
         baccarats: Sequence[BaccaratRecord] = (),
+        wager_races: Sequence[WagerRaceRecord] = (),
     ) -> TimeframeStats:
         since = None if window.delta is None else now - window.delta
         selected = [game for game in games if self._in_window(game, since=since, now=now)]
@@ -108,6 +118,9 @@ class HouseStatsCalculator:
         ]
         selected_baccarat = [
             table for table in baccarats if self._baccarat_in_window(table, since=since, now=now)
+        ]
+        selected_races = [
+            race for race in wager_races if self._race_in_window(race, since=since, now=now)
         ]
         unique_players: set[str] = set()
         volume_lamports = 0
@@ -146,6 +159,11 @@ class HouseStatsCalculator:
             volume_lamports += table.pot_lamports()
             unique_players.update(table.player_ids())
             house_net += int(table.house_pnl_lamports)
+        wager_race_lamports = 0
+        for race in selected_races:
+            paid = race.payout_lamports()
+            wager_race_lamports += paid
+            house_net -= paid
         deposits_usd = Decimal("0")
         withdrawals_usd = Decimal("0")
         for tx in transactions:
@@ -173,6 +191,7 @@ class HouseStatsCalculator:
             deposits_usd=deposits_usd,
             withdrawals_usd=withdrawals_usd,
             house_games_pnl_usd=house_games_pnl_usd,
+            wager_race_lamports=wager_race_lamports,
         )
 
     def _in_window(self, game: GameRecord, *, since: datetime | None, now: datetime) -> bool:
@@ -196,6 +215,13 @@ class HouseStatsCalculator:
         if table.status is not BaccaratStatus.COMPLETED:
             return False
         return self._resolved_in_window(table.resolved_at, since=since, now=now)
+
+    def _race_in_window(
+        self, race: WagerRaceRecord, *, since: datetime | None, now: datetime
+    ) -> bool:
+        if race.status is not WagerRaceStatus.COMPLETED:
+            return False
+        return self._resolved_in_window(race.settled_at, since=since, now=now)
 
     def _resolved_in_window(
         self, resolved_at: datetime | None, *, since: datetime | None, now: datetime
@@ -227,6 +253,7 @@ class HouseStatsService:
         jackpot_repository: JackpotRepository | None = None,
         baccarat_repository: BaccaratRepository | None = None,
         transaction_repository: TransactionRepository | None = None,
+        wager_race_repository: WagerRaceRepository | None = None,
     ) -> None:
         self._games = game_repository
         self._house = house_repository
@@ -237,6 +264,7 @@ class HouseStatsService:
         self._jackpots = jackpot_repository
         self._baccarat = baccarat_repository
         self._transactions = transaction_repository
+        self._wager_races = wager_race_repository
         self._logger = get_logger("casino.house_stats")
 
     async def snapshot(self) -> HouseStatsReport:
@@ -251,6 +279,9 @@ class HouseStatsService:
         transactions: list[TransactionRecord] = []
         if self._transactions is not None:
             transactions = await self._transactions.list_player_flows_since(treasury.stats_reset_at)
+        wager_races: list[WagerRaceRecord] = []
+        if self._wager_races is not None:
+            wager_races = await self._wager_races.list_completed_since(treasury.stats_reset_at)
         quote = await self._prices.get_quote(allow_stale=True)
         return self._calculator.report(
             games=games,
@@ -262,6 +293,7 @@ class HouseStatsService:
             jackpots=jackpots,
             baccarats=baccarats,
             transactions=transactions,
+            wager_races=wager_races,
         )
 
     async def _super_wallet_balance(self) -> int:

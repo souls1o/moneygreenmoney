@@ -112,6 +112,15 @@ class WagerRaceRepository(MongoRepository):
         cursor = self.collection.find({"status": WagerRaceStatus.OPEN.value}, session=session)
         return [self._mapper.wager_race_from_document(document) async for document in cursor]
 
+    async def list_completed_since(
+        self, since: datetime | None = None, session: AsyncIOMotorClientSession | None = None
+    ) -> list[WagerRaceRecord]:
+        query: dict = {"status": WagerRaceStatus.COMPLETED.value}
+        if since is not None:
+            query["settledAt"] = {"$gte": since}
+        cursor = self.collection.find(query, session=session).sort("settledAt", -1)
+        return [self._mapper.wager_race_from_document(document) async for document in cursor]
+
     async def list_due(
         self, now: datetime, session: AsyncIOMotorClientSession | None = None
     ) -> list[WagerRaceRecord]:

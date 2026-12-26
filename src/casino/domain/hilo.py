@@ -32,12 +32,23 @@ def parse_hilo_rank(value: object) -> int:
     return rank
 
 
+def hilo_tie_side(rank: object) -> str:
+    """The one guess that also wins on a same-rank card. A–7 take lower; 8–K take higher."""
+    current = parse_hilo_rank(rank)
+    return "low" if current <= 7 else "high"
+
+
+def hilo_includes_tie(rank: object, guess: object) -> bool:
+    return parse_hilo_guess(guess) == hilo_tie_side(rank)
+
+
 def hilo_chance(rank: object, guess: object) -> Fraction:
     current = parse_hilo_rank(rank)
     side = parse_hilo_guess(guess)
-    if side == "high":
-        return Fraction(HILO_RANKS - current, HILO_RANKS)
-    return Fraction(current - 1, HILO_RANKS)
+    winning = HILO_RANKS - current if side == "high" else current - 1
+    if hilo_includes_tie(current, side):
+        winning += 1
+    return Fraction(winning, HILO_RANKS)
 
 
 def hilo_step_multiplier(rank: object, guess: object) -> Decimal:
@@ -95,9 +106,13 @@ def hilo_payout_lamports(
 
 def hilo_guess_wins(current: int, nxt: int, guess: object) -> bool:
     side = parse_hilo_guess(guess)
+    drawn = int(nxt)
+    rank = int(current)
+    if drawn == rank:
+        return hilo_includes_tie(rank, side)
     if side == "high":
-        return int(nxt) > int(current)
-    return int(nxt) < int(current)
+        return drawn > rank
+    return drawn < rank
 
 
 def hilo_card_label(rank: int, suit: int) -> str:

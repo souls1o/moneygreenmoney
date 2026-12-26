@@ -9,6 +9,7 @@ from casino.domain.enums import CoinSide, GameStatus, GameType
 from casino.domain.hilo import (
     hilo_chance,
     hilo_guess_wins,
+    hilo_includes_tie,
     hilo_next_multiplier,
     hilo_payout_lamports,
     hilo_settled_multiplier,
@@ -20,17 +21,29 @@ from tests.conftest import FixedRandomService
 from tests.test_game_service import GameHarness
 
 
-def test_hilo_strict_and_ace_king() -> None:
-    assert hilo_chance(1, "low") == Fraction(0, 13)
-    assert hilo_chance(13, "high") == Fraction(0, 13)
+def test_hilo_tie_on_one_side_and_ace_king() -> None:
+    assert hilo_includes_tie(1, "low")
+    assert not hilo_includes_tie(1, "high")
+    assert hilo_includes_tie(13, "high")
+    assert not hilo_includes_tie(13, "low")
+    assert hilo_chance(1, "low") == Fraction(1, 13)
+    assert hilo_chance(1, "high") == Fraction(12, 13)
+    assert hilo_chance(13, "high") == Fraction(1, 13)
+    assert hilo_chance(13, "low") == Fraction(12, 13)
     assert hilo_chance(7, "high") == Fraction(6, 13)
+    assert hilo_chance(7, "low") == Fraction(7, 13)
+    assert hilo_chance(8, "high") == Fraction(6, 13)
+    assert hilo_chance(8, "low") == Fraction(7, 13)
     assert hilo_step_multiplier(7, "high") == Decimal("2.10")
     assert hilo_next_multiplier([7], [], "high") == Decimal("2.10")
     assert hilo_settled_multiplier([7, 2], ["high"], hit=0) == Decimal("1.00")
     assert hilo_settled_multiplier([7, 12], ["high"]) == Decimal("2.10")
     assert hilo_guess_wins(7, 8, "high")
     assert not hilo_guess_wins(7, 7, "high")
+    assert hilo_guess_wins(7, 7, "low")
     assert not hilo_guess_wins(7, 6, "high")
+    assert hilo_guess_wins(13, 13, "high")
+    assert hilo_guess_wins(1, 1, "low")
 
 
 @pytest.mark.asyncio
@@ -94,7 +107,25 @@ async def test_hilo_rejects_impossible_and_early_cashout() -> None:
         game_type=GameType.HILO,
     )
     assert game.hilo_ranks == [13]
-    with pytest.raises(GameError, match="impossible"):
-        await harness.service.hilo_guess(game.game_id, "1", "high")
     with pytest.raises(GameError, match="at least one guess"):
         await harness.service.hilo_cashout(game.game_id, "1")
+    lost = await harness.service.hilo_guess(game.game_id, "1", "high")
+    assert lost.status is GameStatus.COMPLETED
+    assert lost.hilo_ranks == [13, 1]
+
+
+@pytest.mark.asyncio
+async def test_hilo_king_tie_on_higher_continues() -> None:
+    harness = GameHarness()
+    harness.service._rng = FixedRandomService(CoinSide.HEADS, hilo=[(13, 0), (13, 1)])
+    harness.house_repo.record.sol_balance_lamports = 5_000_000_000
+    harness.seed_user("1", "10")
+    game = await harness.service.create_game(
+        player1_id="1",
+        fiat_amount=Decimal("5"),
+        side=CoinSide.HEADS,
+        game_type=GameType.HILO,
+    )
+    hopped = await harness.service.hilo_guess(game.game_id, "1", "high")
+    assert hopped.status is GameStatus.ACTIVE
+    assert hopped.hilo_ranks == [13, 13]

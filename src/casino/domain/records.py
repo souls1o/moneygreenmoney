@@ -723,6 +723,9 @@ class WagerRaceRecord:
             return cents_to_usd(self.wagers_usd_cents[user_id])
         return Decimal("0")
 
+    def payout_lamports(self) -> int:
+        return sum(int(value) for value in self.payouts_lamports.values())
+
     def prize_for_place(self, place: int) -> int:
         index = place - 1
         if index < 0 or index >= len(self.prize_lamports):
@@ -987,6 +990,7 @@ class TimeframeStats:
     deposits_usd: Decimal = Decimal("0")
     withdrawals_usd: Decimal = Decimal("0")
     house_games_pnl_usd: Decimal = Decimal("0")
+    wager_race_lamports: int = 0
 
 
 @dataclass(frozen=True, slots=True)

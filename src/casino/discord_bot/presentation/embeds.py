@@ -21,6 +21,7 @@ from casino.domain.hilo import (
     format_hilo_multiplier,
     hilo_card_label,
     hilo_chance,
+    hilo_includes_tie,
     hilo_next_multiplier,
     hilo_settled_multiplier,
 )
@@ -779,9 +780,15 @@ class EmbedFactory:
             high_label = "↑"
             low_label = "↓"
             if high_ok:
-                high_label = f"↑ {format_hilo_multiplier(hilo_next_multiplier(ranks, guesses, 'high'))}x"
+                high_multi = format_hilo_multiplier(hilo_next_multiplier(ranks, guesses, "high"))
+                high_label = (
+                    f"↑ or tie {high_multi}x" if hilo_includes_tie(current_rank, "high") else f"↑ {high_multi}x"
+                )
             if low_ok:
-                low_label = f"↓ {format_hilo_multiplier(hilo_next_multiplier(ranks, guesses, 'low'))}x"
+                low_multi = format_hilo_multiplier(hilo_next_multiplier(ranks, guesses, "low"))
+                low_label = (
+                    f"↓ or tie {low_multi}x" if hilo_includes_tie(current_rank, "low") else f"↓ {low_multi}x"
+                )
             builder.button(
                 high_label,
                 style=discord.ButtonStyle.success,
@@ -1800,7 +1807,8 @@ class EmbedFactory:
                     "Open gems, then **Cash out**. Hit a mine and you lose. "
                     "Odds include a **3%** house edge. No extra 3% game fee.\n"
                     "**Hi-lo** — `/hilo <amount>` vs the house. Guess **higher** or **lower** than the card. "
-                    "Same rank loses. Ace has no lower; King has no higher. Stacked **3%** edge. No extra 3% game fee.\n"
+                    "One option also wins on a **tie**: **or tie** is on lower for A–7 and on higher for 8–K. "
+                    "Stacked **3%** edge. No extra 3% game fee.\n"
                     "**Target** — `/target <amount>` opens a table in the channel you used. Set **1v1 / 1v1v1 / 1v1v1v1**, "
                     "then **Create table**. Players **Lock number** (1–999). Closest to the HMAC draw wins. "
                     "If everyone is equally close, it's a push; if a subset ties closest, they split.\n"
@@ -2257,6 +2265,7 @@ class EmbedFactory:
             f"House games: {self._signed_usd(window.house_games_pnl_usd)}\n"
             f"Fees: {self._usd_then_sol(window.fees_lamports, sol_price)}\n"
             f"Call bot: {self._usd_then_sol(call_pnl, sol_price, signed=True)}\n"
+            f"Wager race: {self._usd_then_sol(-window.wager_race_lamports, sol_price, signed=True)}\n"
             f"House net: {self._usd_then_sol(window.house_net_lamports, sol_price, signed=True)}"
         )
 
@@ -2751,7 +2760,7 @@ class EmbedFactory:
             else "Hidden"
         )
         description = (
-            f"**{self._game_title(game)}** — higher or lower, ranks A–K.\n\n"
+            f"**{self._game_title(game)}** — higher or lower, ranks A–K. One side also wins on a tie.\n\n"
             "**What each number means**\n"
             "• **Server seed hash** — shown when the round starts.\n"
             "• **Server seed** — revealed when the round ends.\n"

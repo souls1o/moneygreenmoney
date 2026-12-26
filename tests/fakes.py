@@ -1034,6 +1034,15 @@ class MemoryWagerRaceRepository:
     async def list_open(self, session=None) -> list[WagerRaceRecord]:
         return [self._clone(race) for race in self.items.values() if race.status is WagerRaceStatus.OPEN]
 
+    async def list_completed_since(self, since=None, session=None) -> list[WagerRaceRecord]:
+        races = [
+            self._clone(race)
+            for race in self.items.values()
+            if race.status is WagerRaceStatus.COMPLETED
+            and (since is None or (race.settled_at is not None and race.settled_at >= since))
+        ]
+        return [race for race in races if race is not None]
+
     async def list_due(self, now, session=None) -> list[WagerRaceRecord]:
         return [
             self._clone(race)

@@ -262,6 +262,7 @@ class ContainerFactory:
             jackpot_repository=jackpots_repo,
             transaction_repository=tx_repo,
             baccarat_repository=baccarat_repo,
+            wager_race_repository=wager_races_repo,
         )
         investors = InvestorService(
             users,

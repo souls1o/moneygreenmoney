@@ -5,8 +5,23 @@ from decimal import Decimal
 
 import pytest
 
-from casino.domain.enums import CoinSide, GameStatus, GameType, JackpotStatus, TransactionStatus, TransactionType
-from casino.domain.records import HOUSE_USER_ID, GameRecord, HouseTreasuryRecord, JackpotRecord, TransactionRecord
+from casino.domain.enums import (
+    CoinSide,
+    GameStatus,
+    GameType,
+    JackpotStatus,
+    TransactionStatus,
+    TransactionType,
+    WagerRaceStatus,
+)
+from casino.domain.records import (
+    HOUSE_USER_ID,
+    GameRecord,
+    HouseTreasuryRecord,
+    JackpotRecord,
+    TransactionRecord,
+    WagerRaceRecord,
+)
 from casino.services.house_stats_service import HouseStatsCalculator, HouseStatsService
 from casino.utils.money import SolAmount
 from tests.conftest import FrozenClock, StubPriceService
@@ -220,6 +235,54 @@ class TestHouseStatsCalculator:
         assert day.house_games_pnl_usd == Decimal("-10")
         assert day.deposits_usd == Decimal("12.50")
         assert day.withdrawals_usd == Decimal("4.00")
+        assert day.wager_race_lamports == 0
+
+    def test_house_net_subtracts_settled_wager_race_payouts(self) -> None:
+        now = datetime(2026, 9, 7, 12, 0, tzinfo=UTC)
+        game = _game(
+            game_id="fee-game",
+            resolved_at=now - timedelta(hours=2),
+            heads=["p1"],
+            tails=["p2"],
+            winners=["p1"],
+        )
+        settled = WagerRaceRecord(
+            race_id="wr-week",
+            guild_id="1",
+            status=WagerRaceStatus.COMPLETED,
+            payouts_lamports={"p1": 50_000_000, "p2": 25_000_000},
+            settled_at=now - timedelta(hours=1),
+        )
+        old_race = WagerRaceRecord(
+            race_id="wr-old",
+            guild_id="1",
+            status=WagerRaceStatus.COMPLETED,
+            payouts_lamports={"p3": 90_000_000},
+            settled_at=now - timedelta(days=10),
+        )
+        open_race = WagerRaceRecord(
+            race_id="wr-open",
+            guild_id="1",
+            status=WagerRaceStatus.OPEN,
+            payouts_lamports={"p4": 10_000_000},
+            settled_at=now,
+        )
+        report = HouseStatsCalculator().report(
+            games=[game],
+            open_tables=0,
+            treasury=HouseTreasuryRecord(sol_balance_lamports=0),
+            sol_price_usd=Decimal("100"),
+            now=now,
+            wager_races=[settled, old_race, open_race],
+        )
+        day = report.timeframes[0]
+        assert day.house_net_lamports == 120_000_000 - 75_000_000
+        assert day.wager_race_lamports == 75_000_000
+        week = report.timeframes[1]
+        assert week.wager_race_lamports == 75_000_000
+        month = report.timeframes[2]
+        assert month.wager_race_lamports == 165_000_000
+        assert month.house_net_lamports == 120_000_000 - 165_000_000
 
 
 @pytest.mark.asyncio
