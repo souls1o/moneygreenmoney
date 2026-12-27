@@ -71,6 +71,7 @@ class HouseStatsCalculator:
         wager_races: Sequence[WagerRaceRecord] = (),
         invites: Sequence[InviteJoinRecord] = (),
         affiliates: Sequence[TransactionRecord] = (),
+        invite_payouts: Sequence[TransactionRecord] = (),
     ) -> HouseStatsReport:
         aware_now = self._require_utc(now)
         pool = treasury.pool_shares()
@@ -97,6 +98,7 @@ class HouseStatsCalculator:
                     wager_races=wager_races,
                     invites=invites,
                     affiliates=affiliates,
+                    invite_payouts=invite_payouts,
                 )
                 for window in windows
             ),
@@ -118,6 +120,7 @@ class HouseStatsCalculator:
         wager_races: Sequence[WagerRaceRecord] = (),
         invites: Sequence[InviteJoinRecord] = (),
         affiliates: Sequence[TransactionRecord] = (),
+        invite_payouts: Sequence[TransactionRecord] = (),
     ) -> TimeframeStats:
         since = None if window.delta is None else now - window.delta
         selected = [game for game in games if self._in_window(game, since=since, now=now)]
@@ -173,11 +176,22 @@ class HouseStatsCalculator:
             wager_race_lamports += paid
             house_net -= paid
         invite_lamports = 0
-        for join in invites:
-            if not join.is_paid() or not self._resolved_in_window(join.paid_at, since=since, now=now):
-                continue
-            invite_lamports += int(join.payout_lamports)
-            house_net -= int(join.payout_lamports)
+        if invite_payouts:
+            for payout in invite_payouts:
+                if payout.user_id in {None, HOUSE_USER_ID}:
+                    continue
+                if payout.type is not TransactionType.INVITE:
+                    continue
+                if not self._tx_in_window(payout, since=since, now=now):
+                    continue
+                invite_lamports += int(payout.amount_lamports)
+                house_net -= int(payout.amount_lamports)
+        else:
+            for join in invites:
+                if not join.is_paid() or not self._resolved_in_window(join.paid_at, since=since, now=now):
+                    continue
+                invite_lamports += int(join.payout_lamports)
+                house_net -= int(join.payout_lamports)
         affiliate_lamports = 0
         for payout in affiliates:
             if payout.user_id in {None, HOUSE_USER_ID}:
@@ -314,8 +328,10 @@ class HouseStatsService:
         if self._invites is not None:
             invites = await self._invites.list_paid_since(treasury.stats_reset_at)
         affiliates: list[TransactionRecord] = []
+        invite_payouts: list[TransactionRecord] = []
         if self._transactions is not None:
             affiliates = await self._transactions.list_affiliate_payouts_since(treasury.stats_reset_at)
+            invite_payouts = await self._transactions.list_invite_payouts_since(treasury.stats_reset_at)
         quote = await self._prices.get_quote(allow_stale=True)
         return self._calculator.report(
             games=games,
@@ -330,6 +346,7 @@ class HouseStatsService:
             wager_races=wager_races,
             invites=invites,
             affiliates=affiliates,
+            invite_payouts=invite_payouts,
         )
 
     async def _super_wallet_balance(self) -> int:

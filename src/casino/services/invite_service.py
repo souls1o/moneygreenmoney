@@ -23,7 +23,7 @@ from casino.utils.money import MathService, SolAmount
 
 
 class InviteService:
-    """Custom invite links. A join pays only after the invitee receives the member role."""
+    """Member invite links. A join pays only after the invitee receives the member role."""
 
     def __init__(
         self,
@@ -71,24 +71,54 @@ class InviteService:
     async def is_tracked_code(self, code: str) -> bool:
         return await self._invites.find_link_by_code(code) is not None
 
-    async def record_join(self, guild_id: str, invitee_id: str, invite_code: str) -> InviteJoinRecord | None:
+    async def resolve_inviter(
+        self,
+        guild_id: str,
+        invite_code: str,
+        discord_inviter_id: str | None,
+        *,
+        bot_user_id: str | None = None,
+    ) -> str | None:
+        link = await self._invites.find_link_by_code(invite_code)
+        if link is not None and link.guild_id == guild_id:
+            return link.user_id
+        if not discord_inviter_id or is_house_seat(discord_inviter_id):
+            return None
+        if bot_user_id and discord_inviter_id == bot_user_id:
+            return None
+        return discord_inviter_id
+
+    async def record_join(
+        self,
+        guild_id: str,
+        invitee_id: str,
+        invite_code: str,
+        inviter_id: str | None = None,
+        *,
+        bot_user_id: str | None = None,
+    ) -> InviteJoinRecord | None:
         if not invite_code or is_house_seat(invitee_id):
             return None
         existing = await self._invites.find_join(guild_id, invitee_id)
         if existing is not None:
             return existing
-        link = await self._invites.find_link_by_code(invite_code)
-        if link is None or link.guild_id != guild_id:
+        owner_id = await self.resolve_inviter(
+            guild_id,
+            invite_code,
+            inviter_id,
+            bot_user_id=bot_user_id,
+        )
+        if owner_id is None:
             return None
-        if link.user_id == invitee_id:
+        if owner_id == invitee_id:
             self._logger.info("invite_self_join_ignored", guildId=guild_id, userId=invitee_id)
             return None
         await self._users.get_or_create(invitee_id)
-        await self._users.get_or_create(link.user_id)
+        await self._users.get_or_create(owner_id)
         join = InviteJoinRecord(
             guild_id=guild_id,
             invitee_id=invitee_id,
-            inviter_id=link.user_id,
+            inviter_id=owner_id,
             invite_code=invite_code,
             status=InviteJoinStatus.JOINED,
             joined_at=self._clock.now(),
@@ -100,7 +130,7 @@ class InviteService:
             "invite_join_recorded",
             guildId=guild_id,
             inviteeId=invitee_id,
-            inviterId=link.user_id,
+            inviterId=owner_id,
             code=invite_code,
         )
         return join
@@ -139,14 +169,12 @@ class InviteService:
         joins = await self._invites.list_for_inviter(guild_id, user_id)
         paid = [join for join in joins if join.is_paid()]
         pending = [join for join in joins if not join.is_paid()]
-        link = await self._invites.find_link(guild_id, user_id)
         return InviteStats(
             reward_usd=self._reward_usd,
             valid_invites=len(paid),
             pending_invites=len(pending),
             paid_lamports=sum(join.payout_lamports for join in paid),
             paid_usd=sum((join.payout_usd for join in paid), Decimal("0")),
-            invite_url=None if link is None else link.url,
         )
 
     async def _pay(self, join: InviteJoinRecord) -> InviteJoinRecord:

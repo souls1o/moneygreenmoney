@@ -316,6 +316,48 @@ class TestHouseStatsCalculator:
         assert day.invite_lamports == 2_500_000
         assert day.house_net_lamports == -2_500_000
 
+    def test_invite_transactions_reduce_house_net(self) -> None:
+        now = datetime(2026, 9, 7, 12, 0, tzinfo=UTC)
+        paid = TransactionRecord(
+            transaction_id="inv-1",
+            type=TransactionType.INVITE,
+            status=TransactionStatus.CONFIRMED,
+            amount_lamports=2_000_000,
+            amount_usd=Decimal("0.20"),
+            user_id="inviter",
+            created_at=now - timedelta(hours=1),
+        )
+        house_debit = TransactionRecord(
+            transaction_id="inv-house",
+            type=TransactionType.INVITE,
+            status=TransactionStatus.CONFIRMED,
+            amount_lamports=2_000_000,
+            amount_usd=Decimal("0.20"),
+            user_id=HOUSE_USER_ID,
+            created_at=now - timedelta(hours=1),
+        )
+        join = InviteJoinRecord(
+            guild_id="1",
+            invitee_id="invitee",
+            inviter_id="inviter",
+            invite_code="abc",
+            status=InviteJoinStatus.PAID,
+            payout_lamports=2_000_000,
+            paid_at=now - timedelta(hours=1),
+        )
+        report = HouseStatsCalculator().report(
+            games=[],
+            open_tables=0,
+            treasury=HouseTreasuryRecord(sol_balance_lamports=0),
+            sol_price_usd=Decimal("100"),
+            now=now,
+            invites=[join],
+            invite_payouts=[paid, house_debit],
+        )
+        day = report.timeframes[0]
+        assert day.invite_lamports == 2_000_000
+        assert day.house_net_lamports == -2_000_000
+
     def test_affiliate_payouts_reduce_house_net(self) -> None:
         now = datetime(2026, 9, 7, 12, 0, tzinfo=UTC)
         paid = TransactionRecord(

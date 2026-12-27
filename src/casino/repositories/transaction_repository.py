@@ -79,8 +79,16 @@ class TransactionRepository(MongoRepository):
         return [self._mapper.transaction_from_document(document) for document in documents]
 
     async def list_affiliate_payouts_since(self, since: datetime | None = None) -> list[TransactionRecord]:
+        return await self._list_player_payouts_since(TransactionType.AFFILIATE, since)
+
+    async def list_invite_payouts_since(self, since: datetime | None = None) -> list[TransactionRecord]:
+        return await self._list_player_payouts_since(TransactionType.INVITE, since)
+
+    async def _list_player_payouts_since(
+        self, tx_type: TransactionType, since: datetime | None = None
+    ) -> list[TransactionRecord]:
         query: dict[str, object] = {
-            "type": TransactionType.AFFILIATE.value,
+            "type": tx_type.value,
             "status": TransactionStatus.CONFIRMED.value,
             "userId": {"$nin": [None, HOUSE_USER_ID]},
         }

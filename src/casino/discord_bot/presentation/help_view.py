@@ -143,7 +143,7 @@ def _help_body(embeds: EmbedFactory, category: str, *, admin: bool) -> tuple[str
                 "`/profile [member]` — casino stats and game history.\n"
                 "`/affiliate [member]` — view affiliate stats, or lock a referrer. The lock cannot be changed. "
                 "House-game bets pay a cut of expected edge. Blackjack and video poker also pay for that hand's mistakes.\n"
-                "`/invites` — your invite link, valid invites, and invite payouts.\n"
+                "`/invites` — valid invites and invite payouts. Share your own Discord invite; joins through it count after verification.\n"
                 "`/rain <amount> <duration>` — start a rain. Joiners need 10% wager and deposit after it starts, "
                 "plus the required status.\n\n"
                 "Support tickets open from the persistent support panel."

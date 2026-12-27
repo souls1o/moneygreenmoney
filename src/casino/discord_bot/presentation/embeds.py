@@ -1626,9 +1626,8 @@ class EmbedFactory:
             f"{math.format_fiat_symbol(stats.paid_usd, 'USD')} "
             f"({math.format_sol(SolAmount.from_lamports(stats.paid_lamports))} SOL)"
         )
-        link = stats.invite_url or "Invite link is not ready yet."
         description = (
-            f"Share your custom invite. A join pays **{reward}** after the invitee verifies "
+            f"Share your own Discord invite. A join pays **{reward}** after the invitee verifies "
             "and receives the Member role. Rewards come from the house book."
         )
         if not member_role_configured:
@@ -1643,8 +1642,6 @@ class EmbedFactory:
             .field("Paid out", paid)
             .divider()
             .field("Waiting on verification", str(stats.pending_invites))
-            .divider()
-            .field("Your invite", link)
         )
         return builder.build()
 

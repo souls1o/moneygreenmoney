@@ -210,6 +210,50 @@ async def test_unknown_or_self_invite_is_ignored() -> None:
 
 
 @pytest.mark.asyncio
+async def test_member_created_invite_pays_the_inviter() -> None:
+    harness = InviteHarness()
+    join = await harness.service.record_join("1", "invitee", "user-code", "inviter")
+    assert join is not None
+    assert join.inviter_id == "inviter"
+    paid = await harness.service.on_verified("1", "invitee")
+    assert paid is not None
+    assert paid.status is InviteJoinStatus.PAID
+    inviter = await harness.users_repo.find_by_discord_id("inviter")
+    assert inviter is not None
+    assert inviter.sol_balance_lamports == paid.payout_lamports
+
+
+@pytest.mark.asyncio
+async def test_legacy_bot_invite_still_credits_original_owner() -> None:
+    harness = InviteHarness()
+    await harness.service.save_link("1", "inviter", "old-bot", "https://discord.gg/old-bot")
+    join = await harness.service.record_join(
+        "1",
+        "invitee",
+        "old-bot",
+        "bot-user",
+        bot_user_id="bot-user",
+    )
+    assert join is not None
+    assert join.inviter_id == "inviter"
+
+
+@pytest.mark.asyncio
+async def test_bot_invite_without_legacy_owner_is_ignored() -> None:
+    harness = InviteHarness()
+    assert (
+        await harness.service.record_join(
+            "1",
+            "invitee",
+            "bot-code",
+            "bot-user",
+            bot_user_id="bot-user",
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
 async def test_invite_pays_only_once() -> None:
     harness = InviteHarness()
     await harness.service.save_link("1", "inviter", "abc", "https://discord.gg/abc")
@@ -253,7 +297,6 @@ def test_invites_panel_shows_reward_count_and_payout() -> None:
             pending_invites=1,
             paid_lamports=6_000_000,
             paid_usd=Decimal("0.60"),
-            invite_url="https://discord.gg/abc",
         ),
         member_role_configured=True,
     )
@@ -261,5 +304,5 @@ def test_invites_panel_shows_reward_count_and_payout() -> None:
     assert "$0.20" in text
     assert "3" in text
     assert "$0.60" in text
-    assert "https://discord.gg/abc" in text
+    assert "own Discord invite" in text
     panel.stop()
