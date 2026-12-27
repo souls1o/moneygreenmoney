@@ -161,8 +161,7 @@ def test_mines_panel_shows_multiplier_and_cashout_amount() -> None:
     panel = factory.mines_table(game)
     text = _panel_text(panel)
     labels = [getattr(item, "label", "") for item in _walk_items(panel.view)]
-    assert f"**{multiplier}x**" in text
-    assert f"Cash out **{cashout}**" in text
+    assert f"**{multiplier}x ({cashout})**" in text
     assert "Cash out" in labels
     assert f"Cash out {cashout}" not in labels
     panel.stop()

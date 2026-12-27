@@ -10,7 +10,7 @@ from casino.discord_bot.presentation.errors import DiscordErrorPresenter
 from casino.discord_bot.presentation.game_setup import start_limbo
 from casino.discord_bot.presentation.interactions import ack, send_panel
 from casino.domain.limbo import parse_limbo_multiplier
-from casino.logging.logger import LogContext
+from casino.logging.logger import LogContext, get_logger
 
 
 class LimboCog(commands.Cog):
@@ -19,6 +19,7 @@ class LimboCog(commands.Cog):
         self._container = container
         self._embeds = EmbedFactory(container)
         self._errors = DiscordErrorPresenter()
+        self._logger = get_logger("casino.discord.limbo")
 
     @app_commands.command(
         name="limbo",
@@ -38,6 +39,7 @@ class LimboCog(commands.Cog):
                 fiat = self._container.validation.parse_fiat_amount(amount)
                 target = parse_limbo_multiplier(multiplier)
             except Exception as exc:
+                self._logger.info("limbo_input_rejected", error=str(exc))
                 await send_panel(interaction, self._errors.panel_for(exc), ephemeral=True)
                 return
             await start_limbo(

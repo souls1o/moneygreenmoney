@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from solana.rpc.commitment import Confirmed, Finalized, Processed
 
-from casino.db.unit_of_work import UnitOfWorkFactory
+from casino.db.unit_of_work import UnitOfWorkFactory, is_transient_transaction_error
 from casino.domain.enums import LedgerEntryType, TransactionType
 from casino.domain.records import HOUSE_USER_ID, UserRecord
 from casino.errors import AlreadyProcessedError, DepositError, FeatureDisabledError
@@ -174,18 +174,30 @@ class DepositService:
             self._logger.warning("deposit_credited_without_price", txSignature=parsed.signature)
         with LogContext.bind(userId=user.discord_id, txSignature=parsed.signature):
             try:
-                async with self._uow.begin() as uow:
-                    mutation = await self._balances.credit(
-                        user_id=user.discord_id,
-                        amount=credited_amount,
-                        entry_type=LedgerEntryType.DEPOSIT,
-                        transaction_type=TransactionType.DEPOSIT,
-                        price_usd=usd_price,
-                        description=f"SOL deposit {parsed.signature}",
-                        solana_signature=parsed.signature,
-                        deposited=True,
-                        session=uow.session,
-                    )
+                for attempt in range(5):
+                    try:
+                        async with self._uow.begin() as uow:
+                            mutation = await self._balances.credit(
+                                user_id=user.discord_id,
+                                amount=credited_amount,
+                                entry_type=LedgerEntryType.DEPOSIT,
+                                transaction_type=TransactionType.DEPOSIT,
+                                price_usd=usd_price,
+                                description=f"SOL deposit {parsed.signature}",
+                                solana_signature=parsed.signature,
+                                deposited=True,
+                                session=uow.session,
+                            )
+                        break
+                    except Exception as exc:
+                        if not is_transient_transaction_error(exc) or attempt == 4:
+                            raise
+                        self._logger.warning(
+                            "transaction_retry",
+                            attempt=attempt + 1,
+                            error=str(exc),
+                        )
+                        await asyncio.sleep(0.05 * (attempt + 1))
             except AlreadyProcessedError:
                 self._logger.info("deposit_duplicate", txSignature=parsed.signature)
                 raise
@@ -223,24 +235,36 @@ class DepositService:
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=HOUSE_USER_ID, txSignature=parsed.signature):
             try:
-                async with self._uow.begin() as uow:
-                    book_before = 0
-                    if self._house is not None:
-                        book_before = (await self._house.get(session=uow.session)).sol_balance_lamports
-                    await self._balances.credit_house_reserve(
-                        amount=credited_amount,
-                        entry_type=LedgerEntryType.DEPOSIT,
-                        transaction_type=TransactionType.DEPOSIT,
-                        price_usd=usd_price,
-                        description=f"SOL house deposit {parsed.signature}",
-                        solana_signature=parsed.signature,
-                        session=uow.session,
-                        align_wallet=False,
-                    )
-                    if self._investors is not None:
-                        await self._investors.on_founder_inflow(
-                            credited_amount, book_before=book_before, session=uow.session
+                for attempt in range(5):
+                    try:
+                        async with self._uow.begin() as uow:
+                            book_before = 0
+                            if self._house is not None:
+                                book_before = (await self._house.get(session=uow.session)).sol_balance_lamports
+                            await self._balances.credit_house_reserve(
+                                amount=credited_amount,
+                                entry_type=LedgerEntryType.DEPOSIT,
+                                transaction_type=TransactionType.DEPOSIT,
+                                price_usd=usd_price,
+                                description=f"SOL house deposit {parsed.signature}",
+                                solana_signature=parsed.signature,
+                                session=uow.session,
+                                align_wallet=False,
+                            )
+                            if self._investors is not None:
+                                await self._investors.on_founder_inflow(
+                                    credited_amount, book_before=book_before, session=uow.session
+                                )
+                        break
+                    except Exception as exc:
+                        if not is_transient_transaction_error(exc) or attempt == 4:
+                            raise
+                        self._logger.warning(
+                            "transaction_retry",
+                            attempt=attempt + 1,
+                            error=str(exc),
                         )
+                        await asyncio.sleep(0.05 * (attempt + 1))
             except AlreadyProcessedError:
                 self._logger.info("house_deposit_duplicate", txSignature=parsed.signature)
                 return

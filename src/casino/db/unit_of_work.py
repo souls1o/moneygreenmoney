@@ -3,9 +3,14 @@ from __future__ import annotations
 from types import TracebackType
 
 from motor.motor_asyncio import AsyncIOMotorClientSession
+from pymongo.errors import PyMongoError
 
 from casino.db.mongo import MongoDatabase
 from casino.logging.logger import get_logger
+
+
+def is_transient_transaction_error(exc: BaseException) -> bool:
+    return isinstance(exc, PyMongoError) and bool(exc.has_error_label("TransientTransactionError"))
 
 
 class MongoUnitOfWork:

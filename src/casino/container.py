@@ -116,6 +116,7 @@ class AppContainer:
     wager_race_worker: WagerRaceWorker
     house: HouseRepository
     fair: ProvablyFairService
+    cursors: CursorRepository
 
     async def startup(self) -> None:
         logger = get_logger("casino.app")
@@ -123,6 +124,11 @@ class AppContainer:
         await IndexInstaller(self.mongo).install()
         await self.solana.connect()
         await self.price.get_quote(allow_stale=False)
+        if self.settings.enable_deposit_monitor and self.solana.is_configured:
+            try:
+                await self.deposit_worker.tick()
+            except Exception:
+                get_logger("casino.app").exception("deposit_startup_catchup_failed")
         try:
             await self.deposits.sync_house_wallet()
         except Exception:
@@ -440,4 +446,5 @@ class ContainerFactory:
             wager_race_worker=wager_race_worker,
             house=house_repo,
             fair=fair,
+            cursors=cursor_repo,
         )

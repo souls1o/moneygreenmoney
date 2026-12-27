@@ -3,6 +3,7 @@ from __future__ import annotations
 from casino.config.settings import Settings
 from casino.domain.enums import UserRole
 from casino.domain.records import UserRecord
+from casino.errors import GameError
 from casino.logging.logger import get_logger
 from casino.repositories.user_repository import UserRepository
 from casino.solana_client.wallets import DepositWalletDeriver
@@ -98,7 +99,7 @@ class UserService:
         return updated
 
     async def ensure_fairness(self, discord_id: str, session=None) -> UserRecord:
-        user = await self._users.find_by_discord_id(discord_id)
+        user = await self._users.find_by_discord_id(discord_id, session=session)
         if user is None:
             user = await self.get_or_create(discord_id)
         if user.fair_client_seed and user.next_server_seed and user.next_server_seed_hash:
@@ -137,7 +138,7 @@ class UserService:
             session=session,
         )
         if updated is None:
-            raise RuntimeError("Could not rotate the next fairness seed.")
+            raise GameError("Could not start that game. Try again.")
         return used
 
     async def randomize_client_seed(self, discord_id: str) -> UserRecord:

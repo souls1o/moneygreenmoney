@@ -10,14 +10,17 @@ from casino.discord_bot.presentation.ids import ComponentIdCodec
 from casino.domain.enums import CoinSide, GameStatus, GameType
 from casino.domain.records import HOUSE_USER_ID, GameRecord
 from casino.domain.tower import (
+    format_tower_multiplier,
     parse_tower_difficulty,
     tower_multiplier,
     tower_payout_lamports,
     tower_visible_floors,
 )
 from casino.errors import GameError
+from casino.utils.money import MathService
 from tests.conftest import FixedRandomService
 from tests.test_game_service import GameHarness
+from tests.test_profile_history import _Container, _panel_text
 
 
 def test_parse_tower_difficulty() -> None:
@@ -89,6 +92,19 @@ def _tower_action_rows(panel) -> list[list[discord.ui.Button]]:
     for child in panel.view.children:
         walk(child)
     return rows
+
+
+def test_tower_panel_shows_multiplier_and_cashout_amount() -> None:
+    factory = EmbedFactory(_Container())  # type: ignore[arg-type]
+    bet_lamports = 50_000_000
+    game = _tower_game(tower_picks=[0], bet_amount_usd=Decimal("5"))
+    multiplier = format_tower_multiplier(tower_multiplier(4, 1))
+    payout = tower_payout_lamports(bet_lamports, 4, 1)
+    cashout = MathService(300).format_fiat_symbol(Decimal("5") * Decimal(payout) / Decimal(bet_lamports), "USD")
+    panel = factory.tower_table(game)
+    text = _panel_text(panel)
+    assert f"**{multiplier}x ({cashout})**" in text
+    panel.stop()
 
 
 def test_tower_table_shows_four_disabled_rows_until_current_floor() -> None:

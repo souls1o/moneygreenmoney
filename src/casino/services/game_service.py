@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from casino.config.settings import Settings
-from casino.db.unit_of_work import UnitOfWorkFactory
+from casino.db.unit_of_work import UnitOfWorkFactory, is_transient_transaction_error
 from casino.domain.blackjack import (
     BlackjackAction,
     BlackjackHand,
@@ -229,89 +230,105 @@ class GameService:
             tails_ids = []
 
         with LogContext.bind(userId=player1_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                if vs_house:
-                    seeds = await self._user_service.take_fair_play(player1_id, session=uow.session)
-                    server_seed = seeds.server_seed
-                    server_seed_hash = seeds.server_seed_hash
-                    client_seed = seeds.client_seed
-                    nonce = seeds.nonce
-                    client_seeds = {player1_id: client_seed} if client_seed else {}
-                else:
-                    creator = await self._user_service.ensure_fairness(player1_id, session=uow.session)
-                    commitment = self._rng.commit()
-                    server_seed = commitment.server_seed
-                    server_seed_hash = commitment.server_seed_hash
-                    client_seed = creator.fair_client_seed
-                    nonce = await self._house.take_next_fair_nonce()
-                    client_seeds = {player1_id: client_seed} if client_seed else {}
-                game = GameRecord(
-                    game_id=game_id,
-                    status=GameStatus.PENDING,
-                    creator_id=player1_id,
-                    bet_amount_lamports=bet.lamports,
-                    currency=currency,
-                    bet_amount_fiat=fiat_amount,
-                    bet_amount_usd=bet_usd,
-                    game_type=game_type,
-                    mode=mode,
-                    heads_ids=heads_ids,
-                    tails_ids=tails_ids,
-                    guild_id=guild_id,
-                    server_seed_hash=server_seed_hash,
-                    server_seed=server_seed,
-                    client_seed=client_seed,
-                    client_seeds=client_seeds,
-                    nonce=nonce,
-                    max_players=max_players if game_type in {GameType.DICE, GameType.TARGET} else 2,
-                    first_to=first_to,
-                    limbo_target=parsed_limbo,
-                    mines_count=parsed_mines,
-                    baccarat_side=parsed_side,
-                    tower_difficulty=parsed_tower,
-                    tower_tiles=tower_tiles_for(parsed_tower) if parsed_tower else 0,
-                    rocket_difficulty=parsed_rocket,
-                    created_at=now,
-                )
-                game.record_wager(player1_id, 0 if game_type is GameType.BACCARAT else bet.lamports)
-                await self._games.insert(game, session=uow.session)
-                if game_type is not GameType.BACCARAT:
-                    mutation = await self._balances.debit(
-                        user_id=player1_id,
-                        amount=bet,
-                        entry_type=LedgerEntryType.BET,
-                        transaction_type=TransactionType.BET,
-                        price_usd=usd_price,
-                        description=f"{game_type.value.title()} wager {game_id}",
-                        game_id=game_id,
-                        session=uow.session,
+            game: GameRecord | None = None
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        if vs_house:
+                            seeds = await self._user_service.take_fair_play(player1_id, session=uow.session)
+                            server_seed = seeds.server_seed
+                            server_seed_hash = seeds.server_seed_hash
+                            client_seed = seeds.client_seed
+                            nonce = seeds.nonce
+                            client_seeds = {player1_id: client_seed} if client_seed else {}
+                        else:
+                            creator = await self._user_service.ensure_fairness(player1_id, session=uow.session)
+                            commitment = self._rng.commit()
+                            server_seed = commitment.server_seed
+                            server_seed_hash = commitment.server_seed_hash
+                            client_seed = creator.fair_client_seed
+                            nonce = await self._house.take_next_fair_nonce()
+                            client_seeds = {player1_id: client_seed} if client_seed else {}
+                        game = GameRecord(
+                            game_id=game_id,
+                            status=GameStatus.PENDING,
+                            creator_id=player1_id,
+                            bet_amount_lamports=bet.lamports,
+                            currency=currency,
+                            bet_amount_fiat=fiat_amount,
+                            bet_amount_usd=bet_usd,
+                            game_type=game_type,
+                            mode=mode,
+                            heads_ids=heads_ids,
+                            tails_ids=tails_ids,
+                            guild_id=guild_id,
+                            server_seed_hash=server_seed_hash,
+                            server_seed=server_seed,
+                            client_seed=client_seed,
+                            client_seeds=client_seeds,
+                            nonce=nonce,
+                            max_players=max_players if game_type in {GameType.DICE, GameType.TARGET} else 2,
+                            first_to=first_to,
+                            limbo_target=parsed_limbo,
+                            mines_count=parsed_mines,
+                            baccarat_side=parsed_side,
+                            tower_difficulty=parsed_tower,
+                            tower_tiles=tower_tiles_for(parsed_tower) if parsed_tower else 0,
+                            rocket_difficulty=parsed_rocket,
+                            created_at=now,
+                        )
+                        game.record_wager(player1_id, 0 if game_type is GameType.BACCARAT else bet.lamports)
+                        await self._games.insert(game, session=uow.session)
+                        if game_type is not GameType.BACCARAT:
+                            mutation = await self._balances.debit(
+                                user_id=player1_id,
+                                amount=bet,
+                                entry_type=LedgerEntryType.BET,
+                                transaction_type=TransactionType.BET,
+                                price_usd=usd_price,
+                                description=f"{game_type.value.title()} wager {game_id}",
+                                game_id=game_id,
+                                session=uow.session,
+                            )
+                            game.ledger_ids.append(mutation.ledger_entry.entry_id)
+                        if game_type is GameType.BLACKJACK:
+                            await self._seat_house_and_deal_blackjack(
+                                game, bet, usd_price, bet_usd, session=uow.session
+                            )
+                        if game_type is GameType.LIMBO:
+                            await self._play_limbo(game, bet, usd_price, bet_usd, session=uow.session)
+                        if game_type is GameType.MINES:
+                            await self._start_mines(game, bet, usd_price, session=uow.session)
+                        if game_type is GameType.BACCARAT:
+                            game.house_seat_ids = [HOUSE_USER_ID]
+                            game.record_wager(HOUSE_USER_ID, 0)
+                            game.ready_ids = [player1_id]
+                            game.status = GameStatus.ACTIVE
+                            game.auto_flip_at = None
+                        if game_type is GameType.TOWER:
+                            await self._start_tower(game, bet, usd_price, session=uow.session)
+                        if game_type is GameType.ROCKET:
+                            await self._start_rocket(game, bet, usd_price, session=uow.session)
+                        if game_type is GameType.HILO:
+                            await self._start_hilo(game, bet, usd_price, session=uow.session)
+                        if game_type is GameType.VIDEOPOKER:
+                            await self._start_videopoker(game, bet, usd_price, session=uow.session)
+                        replaced = await self._games.replace(game, session=uow.session)
+                        if not replaced:
+                            raise GameError("The game could not be stored.")
+                    break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "game_create_retry",
+                        gameId=game_id,
+                        attempt=attempt + 1,
+                        error=str(exc),
                     )
-                    game.ledger_ids.append(mutation.ledger_entry.entry_id)
-                if game_type is GameType.BLACKJACK:
-                    await self._seat_house_and_deal_blackjack(
-                        game, bet, usd_price, bet_usd, session=uow.session
-                    )
-                if game_type is GameType.LIMBO:
-                    await self._play_limbo(game, bet, usd_price, bet_usd, session=uow.session)
-                if game_type is GameType.MINES:
-                    await self._start_mines(game, bet, usd_price, session=uow.session)
-                if game_type is GameType.BACCARAT:
-                    game.house_seat_ids = [HOUSE_USER_ID]
-                    game.record_wager(HOUSE_USER_ID, 0)
-                    game.ready_ids = [player1_id]
-                    game.status = GameStatus.ACTIVE
-                    game.auto_flip_at = None
-                if game_type is GameType.TOWER:
-                    await self._start_tower(game, bet, usd_price, session=uow.session)
-                if game_type is GameType.ROCKET:
-                    await self._start_rocket(game, bet, usd_price, session=uow.session)
-                if game_type is GameType.HILO:
-                    await self._start_hilo(game, bet, usd_price, session=uow.session)
-                if game_type is GameType.VIDEOPOKER:
-                    await self._start_videopoker(game, bet, usd_price, session=uow.session)
-                replaced = await self._games.replace(game, session=uow.session)
-                if not replaced:
-                    raise GameError("The game could not be stored.")
+                    await asyncio.sleep(0.05 * (attempt + 1))
+            if game is None:
+                raise GameError("The game could not be stored.")
 
             self._logger.info(
                 "game_created",
@@ -354,41 +371,53 @@ class GameService:
         bet = SolAmount.from_lamports(existing.bet_amount_lamports)
 
         with LogContext.bind(userId=player_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                debit = await self._balances.debit(
-                    user_id=player_id,
-                    amount=bet,
-                    entry_type=LedgerEntryType.BET,
-                    transaction_type=TransactionType.BET,
-                    price_usd=usd_price,
-                    description=f"{existing.game_type.value.title()} wager {game_id}",
-                    game_id=game_id,
-                    session=uow.session,
-                )
-                claimed = await self._games.try_add_to_side(
-                    game_id,
-                    player_id,
-                    join_side,
-                    capacity,
-                    session=uow.session,
-                )
-                if claimed is None:
-                    await self._balances.credit(
-                        user_id=player_id,
-                        amount=bet,
-                        entry_type=LedgerEntryType.REFUND,
-                        transaction_type=TransactionType.REFUND,
-                        price_usd=usd_price,
-                        description=f"Join failed refund {game_id}",
-                        game_id=game_id,
-                        session=uow.session,
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        debit = await self._balances.debit(
+                            user_id=player_id,
+                            amount=bet,
+                            entry_type=LedgerEntryType.BET,
+                            transaction_type=TransactionType.BET,
+                            price_usd=usd_price,
+                            description=f"{existing.game_type.value.title()} wager {game_id}",
+                            game_id=game_id,
+                            session=uow.session,
+                        )
+                        claimed = await self._games.try_add_to_side(
+                            game_id,
+                            player_id,
+                            join_side,
+                            capacity,
+                            session=uow.session,
+                        )
+                        if claimed is None:
+                            await self._balances.credit(
+                                user_id=player_id,
+                                amount=bet,
+                                entry_type=LedgerEntryType.REFUND,
+                                transaction_type=TransactionType.REFUND,
+                                price_usd=usd_price,
+                                description=f"Join failed refund {game_id}",
+                                game_id=game_id,
+                                session=uow.session,
+                            )
+                            raise GameError("That seat was taken or the game is no longer open.")
+                        claimed.ledger_ids.append(debit.ledger_entry.entry_id)
+                        claimed.record_wager(player_id, bet.lamports)
+                        joiner = await self._user_service.ensure_fairness(player_id, session=uow.session)
+                        self._attach_client_seed(claimed, player_id, joiner.fair_client_seed)
+                        saved = await self._persist_or_start(claimed, usd_price, session=uow.session)
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
                     )
-                    raise GameError("That seat was taken or the game is no longer open.")
-                claimed.ledger_ids.append(debit.ledger_entry.entry_id)
-                claimed.record_wager(player_id, bet.lamports)
-                joiner = await self._user_service.ensure_fairness(player_id, session=uow.session)
-                self._attach_client_seed(claimed, player_id, joiner.fair_client_seed)
-                saved = await self._persist_or_start(claimed, usd_price, session=uow.session)
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("game_seat_taken", side=join_side.value, playerId=player_id)
         return saved
 
@@ -416,42 +445,54 @@ class GameService:
         bet = SolAmount.from_lamports(existing.bet_amount_lamports)
 
         with LogContext.bind(userId=actor_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                _treasury, house_bet = await self._balances.debit_house_reserve(
-                    amount=bet,
-                    price_usd=usd_price,
-                    description=f"House call-bot wager {game_id}",
-                    game_id=game_id,
-                    session=uow.session,
-                )
-                claimed = await self._games.try_add_to_side(
-                    game_id,
-                    house_seat_id,
-                    house_side,
-                    capacity,
-                    house_seat=True,
-                    session=uow.session,
-                )
-                if claimed is None:
-                    await self._balances.credit_house_reserve(
-                        amount=bet,
-                        entry_type=LedgerEntryType.REFUND,
-                        transaction_type=TransactionType.REFUND,
-                        price_usd=usd_price,
-                        description=f"House call-bot refund {game_id}",
-                        game_id=game_id,
-                        session=uow.session,
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        _treasury, house_bet = await self._balances.debit_house_reserve(
+                            amount=bet,
+                            price_usd=usd_price,
+                            description=f"House call-bot wager {game_id}",
+                            game_id=game_id,
+                            session=uow.session,
+                        )
+                        claimed = await self._games.try_add_to_side(
+                            game_id,
+                            house_seat_id,
+                            house_side,
+                            capacity,
+                            house_seat=True,
+                            session=uow.session,
+                        )
+                        if claimed is None:
+                            await self._balances.credit_house_reserve(
+                                amount=bet,
+                                entry_type=LedgerEntryType.REFUND,
+                                transaction_type=TransactionType.REFUND,
+                                price_usd=usd_price,
+                                description=f"House call-bot refund {game_id}",
+                                game_id=game_id,
+                                session=uow.session,
+                            )
+                            raise GameError("Someone else filled this seat first.")
+                        claimed.ledger_ids.append(house_bet.entry_id)
+                        if claimed.is_target():
+                            self._fill_house_target_picks(claimed)
+                            if claimed.target_ready_to_resolve():
+                                saved = await self._complete_target(claimed, usd_price, session=uow.session)
+                            else:
+                                saved = await self._persist_or_start(claimed, usd_price, session=uow.session)
+                        else:
+                            saved = await self._persist_or_start(claimed, usd_price, session=uow.session)
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
                     )
-                    raise GameError("Someone else filled this seat first.")
-                claimed.ledger_ids.append(house_bet.entry_id)
-                if claimed.is_target():
-                    self._fill_house_target_picks(claimed)
-                    if claimed.target_ready_to_resolve():
-                        saved = await self._complete_target(claimed, usd_price, session=uow.session)
-                    else:
-                        saved = await self._persist_or_start(claimed, usd_price, session=uow.session)
-                else:
-                    saved = await self._persist_or_start(claimed, usd_price, session=uow.session)
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("house_called", actorId=actor_id, houseSide=house_side.value, houseSeatId=house_seat_id)
         return saved
 
@@ -467,20 +508,32 @@ class GameService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=player_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                game = await self._games.find_by_id(game_id, session=uow.session)
-                if game is None or game.status is not GameStatus.PENDING or not game.is_target():
-                    raise GameError("This target table is no longer open.")
-                if not game.has_player(player_id) or is_house_seat(player_id):
-                    raise GameError("Sit at this table before locking a number.")
-                if game.has_target_pick(player_id):
-                    raise GameError("Your number is already locked.")
-                game.target_picks[player_id] = pick
-                self._fill_house_target_picks(game)
-                if game.target_ready_to_resolve():
-                    saved = await self._complete_target(game, usd_price, session=uow.session)
-                else:
-                    saved = await self._persist_or_start(game, usd_price, session=uow.session)
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        game = await self._games.find_by_id(game_id, session=uow.session)
+                        if game is None or game.status is not GameStatus.PENDING or not game.is_target():
+                            raise GameError("This target table is no longer open.")
+                        if not game.has_player(player_id) or is_house_seat(player_id):
+                            raise GameError("Sit at this table before locking a number.")
+                        if game.has_target_pick(player_id):
+                            raise GameError("Your number is already locked.")
+                        game.target_picks[player_id] = pick
+                        self._fill_house_target_picks(game)
+                        if game.target_ready_to_resolve():
+                            saved = await self._complete_target(game, usd_price, session=uow.session)
+                        else:
+                            saved = await self._persist_or_start(game, usd_price, session=uow.session)
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("target_pick_locked", pick=pick, status=saved.status.value)
         return saved
 
@@ -568,14 +621,26 @@ class GameService:
         usd_price = quote.sol_price("USD")
 
         with LogContext.bind(userId=player_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                claimed = await self._games.try_mark_ready(game_id, player_id, session=uow.session)
-                if claimed is None:
-                    raise GameError("You cannot ready this game.")
-                if claimed.can_start():
-                    started = await self._persist_or_start(claimed, usd_price, session=uow.session)
-                    self._logger.info("player_ready", playerId=player_id, started=True)
-                    return started
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        claimed = await self._games.try_mark_ready(game_id, player_id, session=uow.session)
+                        if claimed is None:
+                            raise GameError("You cannot ready this game.")
+                        if claimed.can_start():
+                            started = await self._persist_or_start(claimed, usd_price, session=uow.session)
+                            self._logger.info("player_ready", playerId=player_id, started=True)
+                            return started
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("player_ready", playerId=player_id, started=False)
         return claimed
 
@@ -602,45 +667,57 @@ class GameService:
         usd_price = quote.sol_price("USD")
         now = self._clock.now()
         with LogContext.bind(userId=game.creator_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                current = await self._games.find_by_id(game_id, session=uow.session)
-                if current is None:
-                    raise NotFoundError("That game was not found.")
-                if current.status in {GameStatus.COMPLETED, GameStatus.CANCELLED, GameStatus.EXPIRED}:
-                    return current
-                for player_id in current.human_player_ids():
-                    stake = current.wager_for(player_id)
-                    if stake.is_zero():
-                        continue
-                    mutation = await self._balances.credit(
-                        user_id=player_id,
-                        amount=stake,
-                        entry_type=LedgerEntryType.REFUND,
-                        transaction_type=TransactionType.REFUND,
-                        price_usd=usd_price,
-                        description=f"{reason} {current.game_id}",
-                        game_id=current.game_id,
-                        session=uow.session,
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        current = await self._games.find_by_id(game_id, session=uow.session)
+                        if current is None:
+                            raise NotFoundError("That game was not found.")
+                        if current.status in {GameStatus.COMPLETED, GameStatus.CANCELLED, GameStatus.EXPIRED}:
+                            return current
+                        for player_id in current.human_player_ids():
+                            stake = current.wager_for(player_id)
+                            if stake.is_zero():
+                                continue
+                            mutation = await self._balances.credit(
+                                user_id=player_id,
+                                amount=stake,
+                                entry_type=LedgerEntryType.REFUND,
+                                transaction_type=TransactionType.REFUND,
+                                price_usd=usd_price,
+                                description=f"{reason} {current.game_id}",
+                                game_id=current.game_id,
+                                session=uow.session,
+                            )
+                            current.ledger_ids.append(mutation.ledger_entry.entry_id)
+                        house_stake = current.wager_for(HOUSE_USER_ID)
+                        if not house_stake.is_zero():
+                            _treasury, house_refund = await self._balances.credit_house_reserve(
+                                amount=house_stake,
+                                entry_type=LedgerEntryType.REFUND,
+                                transaction_type=TransactionType.REFUND,
+                                price_usd=usd_price,
+                                description=f"{reason} house {current.game_id}",
+                                game_id=current.game_id,
+                                session=uow.session,
+                            )
+                            current.ledger_ids.append(house_refund.entry_id)
+                        current.status = GameStatus.CANCELLED
+                        current.resolved_at = now
+                        current.expires_at = None
+                        replaced = await self._games.replace(current, session=uow.session)
+                        if not replaced:
+                            raise GameError("The game could not be refunded due to a concurrent change.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
                     )
-                    current.ledger_ids.append(mutation.ledger_entry.entry_id)
-                house_stake = current.wager_for(HOUSE_USER_ID)
-                if not house_stake.is_zero():
-                    _treasury, house_refund = await self._balances.credit_house_reserve(
-                        amount=house_stake,
-                        entry_type=LedgerEntryType.REFUND,
-                        transaction_type=TransactionType.REFUND,
-                        price_usd=usd_price,
-                        description=f"{reason} house {current.game_id}",
-                        game_id=current.game_id,
-                        session=uow.session,
-                    )
-                    current.ledger_ids.append(house_refund.entry_id)
-                current.status = GameStatus.CANCELLED
-                current.resolved_at = now
-                current.expires_at = None
-                replaced = await self._games.replace(current, session=uow.session)
-                if not replaced:
-                    raise GameError("The game could not be refunded due to a concurrent change.")
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("vs_house_aborted", reason=reason)
         return current
 
@@ -681,39 +758,51 @@ class GameService:
         usd_price = quote.sol_price("USD")
         now = self._clock.now()
         with LogContext.bind(userId=game.creator_id, gameId=game.game_id):
-            async with self._uow.begin() as uow:
-                current = await self._games.find_by_id(game.game_id, session=uow.session)
-                if current is None:
-                    raise NotFoundError("That game was not found.")
-                if current.has_discord_listing() or current.status in {
-                    GameStatus.COMPLETED,
-                    GameStatus.CANCELLED,
-                    GameStatus.EXPIRED,
-                }:
-                    return current
-                for player_id in current.human_player_ids():
-                    stake = current.wager_for(player_id)
-                    if stake.is_zero():
-                        continue
-                    mutation = await self._balances.credit(
-                        user_id=player_id,
-                        amount=stake,
-                        entry_type=LedgerEntryType.REFUND,
-                        transaction_type=TransactionType.REFUND,
-                        price_usd=usd_price,
-                        description=f"{reason} {current.game_id}",
-                        game_id=current.game_id,
-                        session=uow.session,
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        current = await self._games.find_by_id(game.game_id, session=uow.session)
+                        if current is None:
+                            raise NotFoundError("That game was not found.")
+                        if current.has_discord_listing() or current.status in {
+                            GameStatus.COMPLETED,
+                            GameStatus.CANCELLED,
+                            GameStatus.EXPIRED,
+                        }:
+                            return current
+                        for player_id in current.human_player_ids():
+                            stake = current.wager_for(player_id)
+                            if stake.is_zero():
+                                continue
+                            mutation = await self._balances.credit(
+                                user_id=player_id,
+                                amount=stake,
+                                entry_type=LedgerEntryType.REFUND,
+                                transaction_type=TransactionType.REFUND,
+                                price_usd=usd_price,
+                                description=f"{reason} {current.game_id}",
+                                game_id=current.game_id,
+                                session=uow.session,
+                            )
+                            current.ledger_ids.append(mutation.ledger_entry.entry_id)
+                        current = await self._refund_house_seats(current, usd_price, reason, session=uow.session)
+                        current.status = GameStatus.CANCELLED
+                        current.resolved_at = now
+                        current.expires_at = None
+                        current.message_id = UNPOSTED_RECLAIM_MARK
+                        replaced = await self._games.replace(current, session=uow.session)
+                        if not replaced:
+                            raise GameError("The game could not be refunded due to a concurrent change.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
                     )
-                    current.ledger_ids.append(mutation.ledger_entry.entry_id)
-                current = await self._refund_house_seats(current, usd_price, reason, session=uow.session)
-                current.status = GameStatus.CANCELLED
-                current.resolved_at = now
-                current.expires_at = None
-                current.message_id = UNPOSTED_RECLAIM_MARK
-                replaced = await self._games.replace(current, session=uow.session)
-                if not replaced:
-                    raise GameError("The game could not be refunded due to a concurrent change.")
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("unposted_game_voided", reason=reason)
         return current
 
@@ -721,50 +810,62 @@ class GameService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=game.creator_id, gameId=game.game_id):
-            async with self._uow.begin() as uow:
-                current = await self._games.find_by_id(game.game_id, session=uow.session)
-                if current is None:
-                    raise NotFoundError("That game was not found.")
-                if current.has_discord_listing() or current.status is not GameStatus.COMPLETED:
-                    return current
-                if current.is_vs_house():
-                    for player_id in current.human_player_ids():
-                        loss = -current.player_profit_lamports(player_id)
-                        if loss <= 0:
-                            continue
-                        amount = SolAmount.from_lamports(loss)
-                        try:
-                            _treasury, house_take = await self._balances.debit_house_reserve(
-                                amount=amount,
-                                entry_type=LedgerEntryType.REFUND,
-                                transaction_type=TransactionType.REFUND,
-                                price_usd=usd_price,
-                                description=f"{reason} house {current.game_id}",
-                                game_id=current.game_id,
-                                session=uow.session,
-                            )
-                            current.ledger_ids.append(house_take.entry_id)
-                        except InsufficientHouseReserveError:
-                            self._logger.warning(
-                                "unposted_refund_house_short",
-                                gameId=current.game_id,
-                                lamports=loss,
-                            )
-                        mutation = await self._balances.credit(
-                            user_id=player_id,
-                            amount=amount,
-                            entry_type=LedgerEntryType.REFUND,
-                            transaction_type=TransactionType.REFUND,
-                            price_usd=usd_price,
-                            description=f"{reason} {current.game_id}",
-                            game_id=current.game_id,
-                            session=uow.session,
-                        )
-                        current.ledger_ids.append(mutation.ledger_entry.entry_id)
-                current.message_id = UNPOSTED_RECLAIM_MARK
-                replaced = await self._games.replace(current, session=uow.session)
-                if not replaced:
-                    raise GameError("The game could not be refunded due to a concurrent change.")
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        current = await self._games.find_by_id(game.game_id, session=uow.session)
+                        if current is None:
+                            raise NotFoundError("That game was not found.")
+                        if current.has_discord_listing() or current.status is not GameStatus.COMPLETED:
+                            return current
+                        if current.is_vs_house():
+                            for player_id in current.human_player_ids():
+                                loss = -current.player_profit_lamports(player_id)
+                                if loss <= 0:
+                                    continue
+                                amount = SolAmount.from_lamports(loss)
+                                try:
+                                    _treasury, house_take = await self._balances.debit_house_reserve(
+                                        amount=amount,
+                                        entry_type=LedgerEntryType.REFUND,
+                                        transaction_type=TransactionType.REFUND,
+                                        price_usd=usd_price,
+                                        description=f"{reason} house {current.game_id}",
+                                        game_id=current.game_id,
+                                        session=uow.session,
+                                    )
+                                    current.ledger_ids.append(house_take.entry_id)
+                                except InsufficientHouseReserveError:
+                                    self._logger.warning(
+                                        "unposted_refund_house_short",
+                                        gameId=current.game_id,
+                                        lamports=loss,
+                                    )
+                                mutation = await self._balances.credit(
+                                    user_id=player_id,
+                                    amount=amount,
+                                    entry_type=LedgerEntryType.REFUND,
+                                    transaction_type=TransactionType.REFUND,
+                                    price_usd=usd_price,
+                                    description=f"{reason} {current.game_id}",
+                                    game_id=current.game_id,
+                                    session=uow.session,
+                                )
+                                current.ledger_ids.append(mutation.ledger_entry.entry_id)
+                        current.message_id = UNPOSTED_RECLAIM_MARK
+                        replaced = await self._games.replace(current, session=uow.session)
+                        if not replaced:
+                            raise GameError("The game could not be refunded due to a concurrent change.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("unposted_completed_refunded", reason=reason)
         return current
 
@@ -779,38 +880,50 @@ class GameService:
         now = self._clock.now()
 
         with LogContext.bind(userId=player_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                claimed = await self._games.try_remove_player(game_id, player_id, session=uow.session)
-                if claimed is None:
-                    raise GameError("You cannot leave this game.")
-                mutation = await self._balances.credit(
-                    user_id=player_id,
-                    amount=refund,
-                    entry_type=LedgerEntryType.REFUND,
-                    transaction_type=TransactionType.REFUND,
-                    price_usd=usd_price,
-                    description=f"Left table {game_id}",
-                    game_id=game_id,
-                    session=uow.session,
-                )
-                claimed.ledger_ids.append(mutation.ledger_entry.entry_id)
-                if not claimed.human_player_ids():
-                    emptied = await self._refund_house_seats(claimed, usd_price, "Table emptied", session=uow.session)
-                    emptied.status = GameStatus.CANCELLED
-                    emptied.resolved_at = now
-                    emptied.auto_flip_at = None
-                    replaced = await self._games.replace(emptied, session=uow.session)
-                    if not replaced:
-                        raise GameError("The table could not be closed.")
-                    self._logger.info("player_left", emptied=True)
-                    return emptied
-                if claimed.creator_id == player_id:
-                    claimed.creator_id = claimed.human_player_ids()[0]
-                self._sync_auto_flip(claimed, now)
-                replaced = await self._games.replace(claimed, session=uow.session)
-                if not replaced:
-                    raise GameError("The table could not be updated due to a concurrent change.")
-                self._logger.info("player_left", emptied=False, remaining=len(claimed.human_player_ids()))
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        claimed = await self._games.try_remove_player(game_id, player_id, session=uow.session)
+                        if claimed is None:
+                            raise GameError("You cannot leave this game.")
+                        mutation = await self._balances.credit(
+                            user_id=player_id,
+                            amount=refund,
+                            entry_type=LedgerEntryType.REFUND,
+                            transaction_type=TransactionType.REFUND,
+                            price_usd=usd_price,
+                            description=f"Left table {game_id}",
+                            game_id=game_id,
+                            session=uow.session,
+                        )
+                        claimed.ledger_ids.append(mutation.ledger_entry.entry_id)
+                        if not claimed.human_player_ids():
+                            emptied = await self._refund_house_seats(claimed, usd_price, "Table emptied", session=uow.session)
+                            emptied.status = GameStatus.CANCELLED
+                            emptied.resolved_at = now
+                            emptied.auto_flip_at = None
+                            replaced = await self._games.replace(emptied, session=uow.session)
+                            if not replaced:
+                                raise GameError("The table could not be closed.")
+                            self._logger.info("player_left", emptied=True)
+                            return emptied
+                        if claimed.creator_id == player_id:
+                            claimed.creator_id = claimed.human_player_ids()[0]
+                        self._sync_auto_flip(claimed, now)
+                        replaced = await self._games.replace(claimed, session=uow.session)
+                        if not replaced:
+                            raise GameError("The table could not be updated due to a concurrent change.")
+                        self._logger.info("player_left", emptied=False, remaining=len(claimed.human_player_ids()))
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
         return claimed
 
     async def expire_open_games(self) -> list[GameRecord]:
@@ -1097,23 +1210,35 @@ class GameService:
     async def _auto_flip(self, game: GameRecord) -> GameRecord:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
-        async with self._uow.begin() as uow:
-            current = await self._games.find_by_id(game.game_id, session=uow.session)
-            if current is None or current.status is not GameStatus.PENDING:
-                return current or game
-            if not current.is_full():
-                current.auto_flip_at = None
-                await self._games.replace(current, session=uow.session)
-                return current
-            if current.is_target():
-                current.auto_flip_at = None
-                await self._games.replace(current, session=uow.session)
-                return current
-            if current.is_dice():
-                started, _events = await self._activate_dice(current, usd_price, session=uow.session)
-                self._logger.info("dice_auto_started", gameId=game.game_id)
-                return started
-            resolved = await self._resolve(current, usd_price, session=uow.session)
+        for attempt in range(5):
+            try:
+                async with self._uow.begin() as uow:
+                    current = await self._games.find_by_id(game.game_id, session=uow.session)
+                    if current is None or current.status is not GameStatus.PENDING:
+                        return current or game
+                    if not current.is_full():
+                        current.auto_flip_at = None
+                        await self._games.replace(current, session=uow.session)
+                        return current
+                    if current.is_target():
+                        current.auto_flip_at = None
+                        await self._games.replace(current, session=uow.session)
+                        return current
+                    if current.is_dice():
+                        started, _events = await self._activate_dice(current, usd_price, session=uow.session)
+                        self._logger.info("dice_auto_started", gameId=game.game_id)
+                        return started
+                    resolved = await self._resolve(current, usd_price, session=uow.session)
+                    break
+            except Exception as exc:
+                if not is_transient_transaction_error(exc) or attempt == 4:
+                    raise
+                self._logger.warning(
+                    "transaction_retry",
+                    attempt=attempt + 1,
+                    error=str(exc),
+                )
+                await asyncio.sleep(0.05 * (attempt + 1))
         self._logger.info("game_auto_flipped", gameId=game.game_id)
         return resolved
 
@@ -1151,17 +1276,29 @@ class GameService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=player_id, gameId=game.game_id):
-            async with self._uow.begin() as uow:
-                current = await self._games.find_by_id(game.game_id, session=uow.session)
-                if current is None or current.status is not GameStatus.ACTIVE:
-                    raise GameError("This dice game is no longer active.")
-                if current.current_turn_id() != player_id:
-                    raise GameError("It's not your turn.")
-                events: list[DiceTurnEvent] = []
-                events.append(await self._apply_dice_roll(current, player_id, usd_price, session=uow.session))
-                replaced = await self._games.replace(current, session=uow.session)
-                if not replaced:
-                    raise GameError("The roll could not be stored due to a concurrent update.")
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        current = await self._games.find_by_id(game.game_id, session=uow.session)
+                        if current is None or current.status is not GameStatus.ACTIVE:
+                            raise GameError("This dice game is no longer active.")
+                        if current.current_turn_id() != player_id:
+                            raise GameError("It's not your turn.")
+                        events: list[DiceTurnEvent] = []
+                        events.append(await self._apply_dice_roll(current, player_id, usd_price, session=uow.session))
+                        replaced = await self._games.replace(current, session=uow.session)
+                        if not replaced:
+                            raise GameError("The roll could not be stored due to a concurrent update.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("dice_rolled", playerId=player_id, roundIndex=current.round_index)
         return DicePlayResult(game=current, events=events)
 
@@ -1177,17 +1314,29 @@ class GameService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=seat, gameId=game.game_id):
-            async with self._uow.begin() as uow:
-                current = await self._games.find_by_id(game.game_id, session=uow.session)
-                if current is None or current.status is not GameStatus.ACTIVE:
-                    raise GameError("This dice game is no longer active.")
-                house_id = current.current_turn_id()
-                if house_id is None or not is_house_seat(house_id):
-                    raise GameError("It is not the house's turn.")
-                events = [await self._apply_dice_roll(current, house_id, usd_price, session=uow.session)]
-                replaced = await self._games.replace(current, session=uow.session)
-                if not replaced:
-                    raise GameError("The roll could not be stored due to a concurrent update.")
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        current = await self._games.find_by_id(game.game_id, session=uow.session)
+                        if current is None or current.status is not GameStatus.ACTIVE:
+                            raise GameError("This dice game is no longer active.")
+                        house_id = current.current_turn_id()
+                        if house_id is None or not is_house_seat(house_id):
+                            raise GameError("It is not the house's turn.")
+                        events = [await self._apply_dice_roll(current, house_id, usd_price, session=uow.session)]
+                        replaced = await self._games.replace(current, session=uow.session)
+                        if not replaced:
+                            raise GameError("The roll could not be stored due to a concurrent update.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("dice_house_rolled", playerId=house_id, roundIndex=current.round_index)
         return DicePlayResult(game=current, events=events)
 
@@ -1493,20 +1642,32 @@ class GameService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=game.creator_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                current = await self._games.find_by_id(game_id, session=uow.session)
-                if current is None:
-                    raise NotFoundError("That game was not found.")
-                if current.status is GameStatus.COMPLETED:
-                    return current
-                if not current.is_awaiting_settlement() or current.winner_side is None:
-                    raise GameError("This game is not waiting to settle.")
-                await self._payout_winners(
-                    current, list(current.ids_for(current.winner_side)), usd_price, session=uow.session
-                )
-                replaced = await self._games.replace(current, session=uow.session)
-                if not replaced:
-                    raise GameError("The game could not be settled due to a concurrent update.")
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        current = await self._games.find_by_id(game_id, session=uow.session)
+                        if current is None:
+                            raise NotFoundError("That game was not found.")
+                        if current.status is GameStatus.COMPLETED:
+                            return current
+                        if not current.is_awaiting_settlement() or current.winner_side is None:
+                            raise GameError("This game is not waiting to settle.")
+                        await self._payout_winners(
+                            current, list(current.ids_for(current.winner_side)), usd_price, session=uow.session
+                        )
+                        replaced = await self._games.replace(current, session=uow.session)
+                        if not replaced:
+                            raise GameError("The game could not be settled due to a concurrent update.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
         return current
 
     async def _refund_open_game(
@@ -1515,31 +1676,43 @@ class GameService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=game.creator_id, gameId=game.game_id):
-            async with self._uow.begin() as uow:
-                cancelled = await self._games.cancel_if_pending(
-                    game.game_id, status, self._clock.now(), session=uow.session
-                )
-                if cancelled is None:
-                    current = await self._games.find_by_id(game.game_id, session=uow.session)
-                    if current and current.status in {GameStatus.CANCELLED, GameStatus.EXPIRED}:
-                        return current
-                    raise GameError("This game can no longer be refunded.")
-                for player_id in cancelled.human_player_ids():
-                    mutation = await self._balances.credit(
-                        user_id=player_id,
-                        amount=cancelled.wager_for(player_id),
-                        entry_type=LedgerEntryType.REFUND,
-                        transaction_type=TransactionType.REFUND,
-                        price_usd=usd_price,
-                        description=f"{description} {cancelled.game_id}",
-                        game_id=cancelled.game_id,
-                        session=uow.session,
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        cancelled = await self._games.cancel_if_pending(
+                            game.game_id, status, self._clock.now(), session=uow.session
+                        )
+                        if cancelled is None:
+                            current = await self._games.find_by_id(game.game_id, session=uow.session)
+                            if current and current.status in {GameStatus.CANCELLED, GameStatus.EXPIRED}:
+                                return current
+                            raise GameError("This game can no longer be refunded.")
+                        for player_id in cancelled.human_player_ids():
+                            mutation = await self._balances.credit(
+                                user_id=player_id,
+                                amount=cancelled.wager_for(player_id),
+                                entry_type=LedgerEntryType.REFUND,
+                                transaction_type=TransactionType.REFUND,
+                                price_usd=usd_price,
+                                description=f"{description} {cancelled.game_id}",
+                                game_id=cancelled.game_id,
+                                session=uow.session,
+                            )
+                            cancelled.ledger_ids.append(mutation.ledger_entry.entry_id)
+                        cancelled = await self._refund_house_seats(
+                            cancelled, usd_price, description, session=uow.session
+                        )
+                        await self._games.replace(cancelled, session=uow.session)
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
                     )
-                    cancelled.ledger_ids.append(mutation.ledger_entry.entry_id)
-                cancelled = await self._refund_house_seats(
-                    cancelled, usd_price, description, session=uow.session
-                )
-                await self._games.replace(cancelled, session=uow.session)
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("game_refunded", status=status.value)
         return cancelled
 
@@ -1588,22 +1761,34 @@ class GameService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=player_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                game = await self._games.find_by_id(game_id, session=uow.session)
-                if game is None:
-                    raise NotFoundError("That game was not found.")
-                if not game.is_blackjack() or game.status is not GameStatus.ACTIVE:
-                    raise GameError("This blackjack table is not in play.")
-                if player_id != game.creator_id:
-                    raise GameError("Only the player can act on this table.")
-                if parsed not in game.blackjack_legal_actions():
-                    raise GameError("That action is not available.")
-                await self._apply_blackjack_action(game, parsed, usd_price, session=uow.session)
-                if player_finished(game.blackjack_player_hands):
-                    await self._complete_blackjack(game, usd_price, session=uow.session)
-                replaced = await self._games.replace(game, session=uow.session)
-                if not replaced:
-                    raise GameError("The hand could not be updated due to a concurrent action.")
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        game = await self._games.find_by_id(game_id, session=uow.session)
+                        if game is None:
+                            raise NotFoundError("That game was not found.")
+                        if not game.is_blackjack() or game.status is not GameStatus.ACTIVE:
+                            raise GameError("This blackjack table is not in play.")
+                        if player_id != game.creator_id:
+                            raise GameError("Only the player can act on this table.")
+                        if parsed not in game.blackjack_legal_actions():
+                            raise GameError("That action is not available.")
+                        await self._apply_blackjack_action(game, parsed, usd_price, session=uow.session)
+                        if player_finished(game.blackjack_player_hands):
+                            await self._complete_blackjack(game, usd_price, session=uow.session)
+                        replaced = await self._games.replace(game, session=uow.session)
+                        if not replaced:
+                            raise GameError("The hand could not be updated due to a concurrent action.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("blackjack_action", action=parsed.value, status=game.status.value)
         return game
 
@@ -2003,48 +2188,60 @@ class GameService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=player_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                game = await self._require_active_mines(game_id, player_id, session=uow.session)
-                index = int(tile)
-                if index < 0 or index >= MINES_TILES:
-                    raise GameError("Pick a tile on the board.")
-                if index in game.mines_revealed:
-                    raise GameError("That tile is already open.")
-                if index in game.mines_tiles:
-                    game.mines_revealed.append(index)
-                    game.mines_hit = index
-                    await self._complete_mines(game, usd_price, session=uow.session)
-                else:
-                    extra = self._mines_profit_delta(
-                        game.bet_amount_lamports,
-                        game.mines_count,
-                        len(game.mines_revealed),
-                        len(game.mines_revealed) + 1,
-                    )
-                    if extra > 0:
-                        try:
-                            _treasury, house_bet = await self._balances.debit_house_reserve(
-                                amount=SolAmount.from_lamports(extra),
-                                price_usd=usd_price,
-                                description=f"House mines {game.game_id}",
-                                game_id=game.game_id,
-                                session=uow.session,
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        game = await self._require_active_mines(game_id, player_id, session=uow.session)
+                        index = int(tile)
+                        if index < 0 or index >= MINES_TILES:
+                            raise GameError("Pick a tile on the board.")
+                        if index in game.mines_revealed:
+                            raise GameError("That tile is already open.")
+                        if index in game.mines_tiles:
+                            game.mines_revealed.append(index)
+                            game.mines_hit = index
+                            await self._complete_mines(game, usd_price, session=uow.session)
+                        else:
+                            extra = self._mines_profit_delta(
+                                game.bet_amount_lamports,
+                                game.mines_count,
+                                len(game.mines_revealed),
+                                len(game.mines_revealed) + 1,
                             )
-                        except InsufficientHouseReserveError as exc:
-                            raise GameError(
-                                "The house book does not have enough SOL for that tile."
-                            ) from exc
-                        game.ledger_ids.append(house_bet.entry_id)
-                        game.record_wager(
-                            HOUSE_USER_ID,
-                            game.wager_for(HOUSE_USER_ID).lamports + extra,
-                        )
-                    game.mines_revealed.append(index)
-                    if len(game.mines_revealed) >= mines_gems_available(game.mines_count):
-                        await self._complete_mines(game, usd_price, session=uow.session)
-                replaced = await self._games.replace(game, session=uow.session)
-                if not replaced:
-                    raise GameError("The board could not be updated due to a concurrent action.")
+                            if extra > 0:
+                                try:
+                                    _treasury, house_bet = await self._balances.debit_house_reserve(
+                                        amount=SolAmount.from_lamports(extra),
+                                        price_usd=usd_price,
+                                        description=f"House mines {game.game_id}",
+                                        game_id=game.game_id,
+                                        session=uow.session,
+                                    )
+                                except InsufficientHouseReserveError as exc:
+                                    raise GameError(
+                                        "The house book does not have enough SOL for that tile."
+                                    ) from exc
+                                game.ledger_ids.append(house_bet.entry_id)
+                                game.record_wager(
+                                    HOUSE_USER_ID,
+                                    game.wager_for(HOUSE_USER_ID).lamports + extra,
+                                )
+                            game.mines_revealed.append(index)
+                            if len(game.mines_revealed) >= mines_gems_available(game.mines_count):
+                                await self._complete_mines(game, usd_price, session=uow.session)
+                        replaced = await self._games.replace(game, session=uow.session)
+                        if not replaced:
+                            raise GameError("The board could not be updated due to a concurrent action.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("mines_reveal", tile=index, status=game.status.value)
         return game
 
@@ -2052,14 +2249,26 @@ class GameService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=player_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                game = await self._require_active_mines(game_id, player_id, session=uow.session)
-                if not game.mines_revealed:
-                    raise GameError("Open at least one gem before cashing out.")
-                await self._complete_mines(game, usd_price, session=uow.session)
-                replaced = await self._games.replace(game, session=uow.session)
-                if not replaced:
-                    raise GameError("The board could not be updated due to a concurrent action.")
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        game = await self._require_active_mines(game_id, player_id, session=uow.session)
+                        if not game.mines_revealed:
+                            raise GameError("Open at least one gem before cashing out.")
+                        await self._complete_mines(game, usd_price, session=uow.session)
+                        replaced = await self._games.replace(game, session=uow.session)
+                        if not replaced:
+                            raise GameError("The board could not be updated due to a concurrent action.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("mines_cashout", gems=len(game.mines_revealed))
         return game
 
@@ -2173,36 +2382,48 @@ class GameService:
         quote = await self._prices.get_quote()
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=player_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                game = await self._games.find_by_id(game_id, session=uow.session)
-                if game is None:
-                    raise NotFoundError("That game was not found.")
-                if not game.is_baccarat() or game.status is not GameStatus.ACTIVE:
-                    raise GameError("This baccarat table is not waiting for a bet.")
-                if player_id != game.creator_id:
-                    raise GameError("Only the player can bet on this table.")
-                if game.baccarat_side is not None:
-                    raise GameError("A side is already locked for this round.")
-                bet = SolAmount.from_lamports(game.bet_amount_lamports)
-                await self._require_vs_house_bet_cap(bet)
-                mutation = await self._balances.debit(
-                    user_id=player_id,
-                    amount=bet,
-                    entry_type=LedgerEntryType.BET,
-                    transaction_type=TransactionType.BET,
-                    price_usd=usd_price,
-                    description=f"Baccarat wager {game.game_id}",
-                    game_id=game.game_id,
-                    session=uow.session,
-                )
-                game.ledger_ids.append(mutation.ledger_entry.entry_id)
-                game.record_wager(player_id, bet.lamports)
-                game.baccarat_side = parsed
-                bet_usd = game.stake_usd() if game.bet_amount_usd > 0 else self._math.sol_to_fiat(bet, usd_price)
-                await self._play_baccarat(game, bet, usd_price, bet_usd, session=uow.session)
-                replaced = await self._games.replace(game, session=uow.session)
-                if not replaced:
-                    raise GameError("The round could not be updated due to a concurrent action.")
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        game = await self._games.find_by_id(game_id, session=uow.session)
+                        if game is None:
+                            raise NotFoundError("That game was not found.")
+                        if not game.is_baccarat() or game.status is not GameStatus.ACTIVE:
+                            raise GameError("This baccarat table is not waiting for a bet.")
+                        if player_id != game.creator_id:
+                            raise GameError("Only the player can bet on this table.")
+                        if game.baccarat_side is not None:
+                            raise GameError("A side is already locked for this round.")
+                        bet = SolAmount.from_lamports(game.bet_amount_lamports)
+                        await self._require_vs_house_bet_cap(bet)
+                        mutation = await self._balances.debit(
+                            user_id=player_id,
+                            amount=bet,
+                            entry_type=LedgerEntryType.BET,
+                            transaction_type=TransactionType.BET,
+                            price_usd=usd_price,
+                            description=f"Baccarat wager {game.game_id}",
+                            game_id=game.game_id,
+                            session=uow.session,
+                        )
+                        game.ledger_ids.append(mutation.ledger_entry.entry_id)
+                        game.record_wager(player_id, bet.lamports)
+                        game.baccarat_side = parsed
+                        bet_usd = game.stake_usd() if game.bet_amount_usd > 0 else self._math.sol_to_fiat(bet, usd_price)
+                        await self._play_baccarat(game, bet, usd_price, bet_usd, session=uow.session)
+                        replaced = await self._games.replace(game, session=uow.session)
+                        if not replaced:
+                            raise GameError("The round could not be updated due to a concurrent action.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("baccarat_played", side=parsed.value)
         return game
 
@@ -2310,49 +2531,61 @@ class GameService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=player_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                game = await self._require_active_tower(game_id, player_id, session=uow.session)
-                floor = len(game.tower_picks)
-                index = int(tile)
-                if index < 0 or index >= game.tower_tiles:
-                    raise GameError("Pick a tile on this floor.")
-                if floor >= len(game.tower_layout):
-                    raise GameError("This tower is already finished.")
-                if game.tower_layout[floor] == index:
-                    game.tower_picks.append(index)
-                    game.tower_hit = floor
-                    await self._complete_tower(game, usd_price, session=uow.session)
-                else:
-                    extra = self._tower_profit_delta(
-                        game.bet_amount_lamports,
-                        game.tower_tiles,
-                        floor,
-                        floor + 1,
-                    )
-                    if extra > 0:
-                        try:
-                            _treasury, house_bet = await self._balances.debit_house_reserve(
-                                amount=SolAmount.from_lamports(extra),
-                                price_usd=usd_price,
-                                description=f"House tower {game.game_id}",
-                                game_id=game.game_id,
-                                session=uow.session,
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        game = await self._require_active_tower(game_id, player_id, session=uow.session)
+                        floor = len(game.tower_picks)
+                        index = int(tile)
+                        if index < 0 or index >= game.tower_tiles:
+                            raise GameError("Pick a tile on this floor.")
+                        if floor >= len(game.tower_layout):
+                            raise GameError("This tower is already finished.")
+                        if game.tower_layout[floor] == index:
+                            game.tower_picks.append(index)
+                            game.tower_hit = floor
+                            await self._complete_tower(game, usd_price, session=uow.session)
+                        else:
+                            extra = self._tower_profit_delta(
+                                game.bet_amount_lamports,
+                                game.tower_tiles,
+                                floor,
+                                floor + 1,
                             )
-                        except InsufficientHouseReserveError as exc:
-                            raise GameError(
-                                "The house book does not have enough SOL for that floor."
-                            ) from exc
-                        game.ledger_ids.append(house_bet.entry_id)
-                        game.record_wager(
-                            HOUSE_USER_ID,
-                            game.wager_for(HOUSE_USER_ID).lamports + extra,
-                        )
-                    game.tower_picks.append(index)
-                    if len(game.tower_picks) >= TOWER_FLOORS:
-                        await self._complete_tower(game, usd_price, session=uow.session)
-                replaced = await self._games.replace(game, session=uow.session)
-                if not replaced:
-                    raise GameError("The tower could not be updated due to a concurrent action.")
+                            if extra > 0:
+                                try:
+                                    _treasury, house_bet = await self._balances.debit_house_reserve(
+                                        amount=SolAmount.from_lamports(extra),
+                                        price_usd=usd_price,
+                                        description=f"House tower {game.game_id}",
+                                        game_id=game.game_id,
+                                        session=uow.session,
+                                    )
+                                except InsufficientHouseReserveError as exc:
+                                    raise GameError(
+                                        "The house book does not have enough SOL for that floor."
+                                    ) from exc
+                                game.ledger_ids.append(house_bet.entry_id)
+                                game.record_wager(
+                                    HOUSE_USER_ID,
+                                    game.wager_for(HOUSE_USER_ID).lamports + extra,
+                                )
+                            game.tower_picks.append(index)
+                            if len(game.tower_picks) >= TOWER_FLOORS:
+                                await self._complete_tower(game, usd_price, session=uow.session)
+                        replaced = await self._games.replace(game, session=uow.session)
+                        if not replaced:
+                            raise GameError("The tower could not be updated due to a concurrent action.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("tower_pick", tile=index, floor=floor, status=game.status.value)
         return game
 
@@ -2360,14 +2593,26 @@ class GameService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=player_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                game = await self._require_active_tower(game_id, player_id, session=uow.session)
-                if not game.tower_picks:
-                    raise GameError("Climb at least one floor before cashing out.")
-                await self._complete_tower(game, usd_price, session=uow.session)
-                replaced = await self._games.replace(game, session=uow.session)
-                if not replaced:
-                    raise GameError("The tower could not be updated due to a concurrent action.")
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        game = await self._require_active_tower(game_id, player_id, session=uow.session)
+                        if not game.tower_picks:
+                            raise GameError("Climb at least one floor before cashing out.")
+                        await self._complete_tower(game, usd_price, session=uow.session)
+                        replaced = await self._games.replace(game, session=uow.session)
+                        if not replaced:
+                            raise GameError("The tower could not be updated due to a concurrent action.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("tower_cashout", floors=len(game.tower_picks))
         return game
 
@@ -2480,45 +2725,57 @@ class GameService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=player_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                game = await self._require_active_rocket(game_id, player_id, session=uow.session)
-                target = int(stage)
-                current = int(game.rocket_steps)
-                if target != current or target < 0 or target >= ROCKET_STAGES:
-                    raise GameError("Advance the current rocket stage.")
-                danger = int(game.rocket_danger)
-                if target == danger:
-                    game.rocket_hit = danger
-                    await self._complete_rocket(game, usd_price, session=uow.session)
-                else:
-                    extra = self._rocket_profit_delta(
-                        game.bet_amount_lamports,
-                        game.rocket_difficulty,
-                        current,
-                        current + 1,
-                    )
-                    if extra > 0:
-                        try:
-                            _treasury, house_bet = await self._balances.debit_house_reserve(
-                                amount=SolAmount.from_lamports(extra),
-                                price_usd=usd_price,
-                                description=f"House rocket {game.game_id}",
-                                game_id=game.game_id,
-                                session=uow.session,
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        game = await self._require_active_rocket(game_id, player_id, session=uow.session)
+                        target = int(stage)
+                        current = int(game.rocket_steps)
+                        if target != current or target < 0 or target >= ROCKET_STAGES:
+                            raise GameError("Advance the current rocket stage.")
+                        danger = int(game.rocket_danger)
+                        if target == danger:
+                            game.rocket_hit = danger
+                            await self._complete_rocket(game, usd_price, session=uow.session)
+                        else:
+                            extra = self._rocket_profit_delta(
+                                game.bet_amount_lamports,
+                                game.rocket_difficulty,
+                                current,
+                                current + 1,
                             )
-                        except InsufficientHouseReserveError as exc:
-                            raise GameError(
-                                "The house book does not have enough SOL for that stage."
-                            ) from exc
-                        game.ledger_ids.append(house_bet.entry_id)
-                        game.record_wager(
-                            HOUSE_USER_ID,
-                            game.wager_for(HOUSE_USER_ID).lamports + extra,
-                        )
-                    game.rocket_steps = current + 1
-                replaced = await self._games.replace(game, session=uow.session)
-                if not replaced:
-                    raise GameError("The rocket could not be updated due to a concurrent action.")
+                            if extra > 0:
+                                try:
+                                    _treasury, house_bet = await self._balances.debit_house_reserve(
+                                        amount=SolAmount.from_lamports(extra),
+                                        price_usd=usd_price,
+                                        description=f"House rocket {game.game_id}",
+                                        game_id=game.game_id,
+                                        session=uow.session,
+                                    )
+                                except InsufficientHouseReserveError as exc:
+                                    raise GameError(
+                                        "The house book does not have enough SOL for that stage."
+                                    ) from exc
+                                game.ledger_ids.append(house_bet.entry_id)
+                                game.record_wager(
+                                    HOUSE_USER_ID,
+                                    game.wager_for(HOUSE_USER_ID).lamports + extra,
+                                )
+                            game.rocket_steps = current + 1
+                        replaced = await self._games.replace(game, session=uow.session)
+                        if not replaced:
+                            raise GameError("The rocket could not be updated due to a concurrent action.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info(
                 "rocket_advance",
                 stage=target,
@@ -2531,14 +2788,26 @@ class GameService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=player_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                game = await self._require_active_rocket(game_id, player_id, session=uow.session)
-                if game.rocket_steps <= 0:
-                    raise GameError("Clear at least one stage before cashing out.")
-                await self._complete_rocket(game, usd_price, session=uow.session)
-                replaced = await self._games.replace(game, session=uow.session)
-                if not replaced:
-                    raise GameError("The rocket could not be updated due to a concurrent action.")
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        game = await self._require_active_rocket(game_id, player_id, session=uow.session)
+                        if game.rocket_steps <= 0:
+                            raise GameError("Clear at least one stage before cashing out.")
+                        await self._complete_rocket(game, usd_price, session=uow.session)
+                        replaced = await self._games.replace(game, session=uow.session)
+                        if not replaced:
+                            raise GameError("The rocket could not be updated due to a concurrent action.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("rocket_cashout", steps=game.rocket_steps)
         return game
 
@@ -2655,59 +2924,71 @@ class GameService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=player_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                game = await self._require_active_hilo(game_id, player_id, session=uow.session)
-                side = parse_hilo_guess(guess)
-                if len(game.hilo_guesses) >= HILO_MAX_STEPS:
-                    raise GameError("Cash out this hi-lo run.")
-                if not game.hilo_ranks:
-                    raise GameError("This hi-lo round is missing its card.")
-                current = int(game.hilo_ranks[-1])
-                if hilo_chance(current, side) <= 0:
-                    raise GameError("That guess is impossible on this card.")
-                if not game.server_seed:
-                    raise GameError("This game is missing its server seed.")
-                fair = self._rng.resolve_hilo(
-                    game.server_seed, game.client_seed, game.nonce, len(game.hilo_ranks)
-                )
-                nxt = int(fair.rank)
-                game.hilo_guesses.append(side)
-                game.hilo_ranks.append(nxt)
-                game.hilo_suits.append(int(fair.suit))
-                if not hilo_guess_wins(current, nxt, side):
-                    game.hilo_hit = len(game.hilo_guesses) - 1
-                    await self._complete_hilo(game, usd_price, session=uow.session)
-                else:
-                    extra = self._hilo_profit_delta(
-                        game.bet_amount_lamports,
-                        game.hilo_ranks[:-1],
-                        game.hilo_guesses[:-1],
-                        game.hilo_ranks,
-                        game.hilo_guesses,
-                    )
-                    if extra > 0:
-                        try:
-                            _treasury, house_bet = await self._balances.debit_house_reserve(
-                                amount=SolAmount.from_lamports(extra),
-                                price_usd=usd_price,
-                                description=f"House hi-lo {game.game_id}",
-                                game_id=game.game_id,
-                                session=uow.session,
-                            )
-                        except InsufficientHouseReserveError as exc:
-                            raise GameError(
-                                "The house book does not have enough SOL for that guess."
-                            ) from exc
-                        game.ledger_ids.append(house_bet.entry_id)
-                        game.record_wager(
-                            HOUSE_USER_ID,
-                            game.wager_for(HOUSE_USER_ID).lamports + extra,
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        game = await self._require_active_hilo(game_id, player_id, session=uow.session)
+                        side = parse_hilo_guess(guess)
+                        if len(game.hilo_guesses) >= HILO_MAX_STEPS:
+                            raise GameError("Cash out this hi-lo run.")
+                        if not game.hilo_ranks:
+                            raise GameError("This hi-lo round is missing its card.")
+                        current = int(game.hilo_ranks[-1])
+                        if hilo_chance(current, side) <= 0:
+                            raise GameError("That guess is impossible on this card.")
+                        if not game.server_seed:
+                            raise GameError("This game is missing its server seed.")
+                        fair = self._rng.resolve_hilo(
+                            game.server_seed, game.client_seed, game.nonce, len(game.hilo_ranks)
                         )
-                    if len(game.hilo_guesses) >= HILO_MAX_STEPS:
-                        await self._complete_hilo(game, usd_price, session=uow.session)
-                replaced = await self._games.replace(game, session=uow.session)
-                if not replaced:
-                    raise GameError("Hi-lo could not be updated due to a concurrent action.")
+                        nxt = int(fair.rank)
+                        game.hilo_guesses.append(side)
+                        game.hilo_ranks.append(nxt)
+                        game.hilo_suits.append(int(fair.suit))
+                        if not hilo_guess_wins(current, nxt, side):
+                            game.hilo_hit = len(game.hilo_guesses) - 1
+                            await self._complete_hilo(game, usd_price, session=uow.session)
+                        else:
+                            extra = self._hilo_profit_delta(
+                                game.bet_amount_lamports,
+                                game.hilo_ranks[:-1],
+                                game.hilo_guesses[:-1],
+                                game.hilo_ranks,
+                                game.hilo_guesses,
+                            )
+                            if extra > 0:
+                                try:
+                                    _treasury, house_bet = await self._balances.debit_house_reserve(
+                                        amount=SolAmount.from_lamports(extra),
+                                        price_usd=usd_price,
+                                        description=f"House hi-lo {game.game_id}",
+                                        game_id=game.game_id,
+                                        session=uow.session,
+                                    )
+                                except InsufficientHouseReserveError as exc:
+                                    raise GameError(
+                                        "The house book does not have enough SOL for that guess."
+                                    ) from exc
+                                game.ledger_ids.append(house_bet.entry_id)
+                                game.record_wager(
+                                    HOUSE_USER_ID,
+                                    game.wager_for(HOUSE_USER_ID).lamports + extra,
+                                )
+                            if len(game.hilo_guesses) >= HILO_MAX_STEPS:
+                                await self._complete_hilo(game, usd_price, session=uow.session)
+                        replaced = await self._games.replace(game, session=uow.session)
+                        if not replaced:
+                            raise GameError("Hi-lo could not be updated due to a concurrent action.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info(
                 "hilo_guess",
                 guess=side,
@@ -2720,14 +3001,26 @@ class GameService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=player_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                game = await self._require_active_hilo(game_id, player_id, session=uow.session)
-                if not game.hilo_guesses:
-                    raise GameError("Clear at least one guess before cashing out.")
-                await self._complete_hilo(game, usd_price, session=uow.session)
-                replaced = await self._games.replace(game, session=uow.session)
-                if not replaced:
-                    raise GameError("Hi-lo could not be updated due to a concurrent action.")
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        game = await self._require_active_hilo(game_id, player_id, session=uow.session)
+                        if not game.hilo_guesses:
+                            raise GameError("Clear at least one guess before cashing out.")
+                        await self._complete_hilo(game, usd_price, session=uow.session)
+                        replaced = await self._games.replace(game, session=uow.session)
+                        if not replaced:
+                            raise GameError("Hi-lo could not be updated due to a concurrent action.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("hilo_cashout", steps=len(game.hilo_guesses))
         return game
 
@@ -2845,15 +3138,27 @@ class GameService:
 
     async def videopoker_hold(self, game_id: str, player_id: str, index: int) -> GameRecord:
         with LogContext.bind(userId=player_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                game = await self._require_active_videopoker(game_id, player_id, session=uow.session)
-                slot = parse_videopoker_hold(index)
-                if len(game.poker_held) != VIDEOPOKER_HAND_SIZE:
-                    game.poker_held = [False] * VIDEOPOKER_HAND_SIZE
-                game.poker_held[slot] = not game.poker_held[slot]
-                replaced = await self._games.replace(game, session=uow.session)
-                if not replaced:
-                    raise GameError("Video poker could not be updated due to a concurrent action.")
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        game = await self._require_active_videopoker(game_id, player_id, session=uow.session)
+                        slot = parse_videopoker_hold(index)
+                        if len(game.poker_held) != VIDEOPOKER_HAND_SIZE:
+                            game.poker_held = [False] * VIDEOPOKER_HAND_SIZE
+                        game.poker_held[slot] = not game.poker_held[slot]
+                        replaced = await self._games.replace(game, session=uow.session)
+                        if not replaced:
+                            raise GameError("Video poker could not be updated due to a concurrent action.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("videopoker_hold", index=slot, held=game.poker_held[slot])
         return game
 
@@ -2861,42 +3166,54 @@ class GameService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=player_id, gameId=game_id):
-            async with self._uow.begin() as uow:
-                game = await self._require_active_videopoker(game_id, player_id, session=uow.session)
-                if len(game.poker_cards) != VIDEOPOKER_HAND_SIZE:
-                    raise GameError("This video poker hand is missing cards.")
-                held = list(game.poker_held) if len(game.poker_held) == VIDEOPOKER_HAND_SIZE else [False] * VIDEOPOKER_HAND_SIZE
-                drawn, cursor = apply_videopoker_draw(game.poker_cards, held, game.poker_deck, game.poker_next)
-                hand = evaluate_videopoker_hand(drawn)
-                profit = SolAmount.from_lamports(
-                    videopoker_profit_lamports(game.bet_amount_lamports, hand)
-                )
-                if not profit.is_zero():
-                    try:
-                        _treasury, house_bet = await self._balances.debit_house_reserve(
-                            amount=profit,
-                            price_usd=usd_price,
-                            description=f"House video poker {game.game_id}",
-                            game_id=game.game_id,
-                            session=uow.session,
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        game = await self._require_active_videopoker(game_id, player_id, session=uow.session)
+                        if len(game.poker_cards) != VIDEOPOKER_HAND_SIZE:
+                            raise GameError("This video poker hand is missing cards.")
+                        held = list(game.poker_held) if len(game.poker_held) == VIDEOPOKER_HAND_SIZE else [False] * VIDEOPOKER_HAND_SIZE
+                        drawn, cursor = apply_videopoker_draw(game.poker_cards, held, game.poker_deck, game.poker_next)
+                        hand = evaluate_videopoker_hand(drawn)
+                        profit = SolAmount.from_lamports(
+                            videopoker_profit_lamports(game.bet_amount_lamports, hand)
                         )
-                    except InsufficientHouseReserveError as exc:
-                        raise GameError(
-                            "The house book does not have enough SOL for that payout."
-                        ) from exc
-                    game.ledger_ids.append(house_bet.entry_id)
-                    game.record_wager(
-                        HOUSE_USER_ID,
-                        game.wager_for(HOUSE_USER_ID).lamports + profit.lamports,
+                        if not profit.is_zero():
+                            try:
+                                _treasury, house_bet = await self._balances.debit_house_reserve(
+                                    amount=profit,
+                                    price_usd=usd_price,
+                                    description=f"House video poker {game.game_id}",
+                                    game_id=game.game_id,
+                                    session=uow.session,
+                                )
+                            except InsufficientHouseReserveError as exc:
+                                raise GameError(
+                                    "The house book does not have enough SOL for that payout."
+                                ) from exc
+                            game.ledger_ids.append(house_bet.entry_id)
+                            game.record_wager(
+                                HOUSE_USER_ID,
+                                game.wager_for(HOUSE_USER_ID).lamports + profit.lamports,
+                            )
+                        game.poker_cards = drawn
+                        game.poker_held = held
+                        game.poker_next = cursor
+                        game.poker_hand = hand
+                        await self._complete_videopoker(game, usd_price, session=uow.session)
+                        replaced = await self._games.replace(game, session=uow.session)
+                        if not replaced:
+                            raise GameError("Video poker could not be updated due to a concurrent action.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
                     )
-                game.poker_cards = drawn
-                game.poker_held = held
-                game.poker_next = cursor
-                game.poker_hand = hand
-                await self._complete_videopoker(game, usd_price, session=uow.session)
-                replaced = await self._games.replace(game, session=uow.session)
-                if not replaced:
-                    raise GameError("Video poker could not be updated due to a concurrent action.")
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("videopoker_draw", hand=game.poker_hand, status=game.status.value)
         return game
 

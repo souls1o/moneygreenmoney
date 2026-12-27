@@ -13,7 +13,7 @@ from casino.crypto.ltc_tx import (
     estimate_p2wpkh_vsize,
     ltc_address_from_private_key,
 )
-from casino.db.unit_of_work import UnitOfWorkFactory
+from casino.db.unit_of_work import UnitOfWorkFactory, is_transient_transaction_error
 from casino.domain.enums import LedgerEntryType, TransactionType
 from casino.domain.records import UserRecord
 from casino.errors import AlreadyProcessedError, PriceUnavailableError
@@ -128,18 +128,30 @@ class AltcoinDepositService:
         )
         with LogContext.bind(userId=user.discord_id, txSignature=key):
             try:
-                async with self._uow.begin() as uow:
-                    mutation = await self._balances.credit(
-                        user_id=user.discord_id,
-                        amount=amount,
-                        entry_type=LedgerEntryType.DEPOSIT,
-                        transaction_type=TransactionType.DEPOSIT,
-                        price_usd=sol_usd,
-                        description=description,
-                        solana_signature=key,
-                        deposited=True,
-                        session=uow.session,
-                    )
+                for attempt in range(5):
+                    try:
+                        async with self._uow.begin() as uow:
+                            mutation = await self._balances.credit(
+                                user_id=user.discord_id,
+                                amount=amount,
+                                entry_type=LedgerEntryType.DEPOSIT,
+                                transaction_type=TransactionType.DEPOSIT,
+                                price_usd=sol_usd,
+                                description=description,
+                                solana_signature=key,
+                                deposited=True,
+                                session=uow.session,
+                            )
+                        break
+                    except Exception as exc:
+                        if not is_transient_transaction_error(exc) or attempt == 4:
+                            raise
+                        self._logger.warning(
+                            "transaction_retry",
+                            attempt=attempt + 1,
+                            error=str(exc),
+                        )
+                        await asyncio.sleep(0.05 * (attempt + 1))
             except AlreadyProcessedError:
                 return None
             self._logger.info(

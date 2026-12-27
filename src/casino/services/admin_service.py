@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from casino.db.unit_of_work import UnitOfWorkFactory
+from casino.db.unit_of_work import UnitOfWorkFactory, is_transient_transaction_error
 from casino.domain.enums import LedgerEntryType, TransactionType, UserRole
 from casino.domain.investor import equity_lamports, shares_to_burn
 from casino.domain.records import HOUSE_USER_ID, HouseTreasuryRecord, UserRecord
@@ -71,27 +73,39 @@ class AdminService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         description = f"Admin adjustment by {actor_id}: {reason}"
-        async with self._uow.begin() as uow:
-            if credit:
-                mutation = await self._balances.credit(
-                    user_id=target_discord_id,
-                    amount=amount,
-                    entry_type=LedgerEntryType.ADJUSTMENT,
-                    transaction_type=TransactionType.ADJUSTMENT,
-                    price_usd=usd_price,
-                    description=description,
-                    session=uow.session,
+        for attempt in range(5):
+            try:
+                async with self._uow.begin() as uow:
+                    if credit:
+                        mutation = await self._balances.credit(
+                            user_id=target_discord_id,
+                            amount=amount,
+                            entry_type=LedgerEntryType.ADJUSTMENT,
+                            transaction_type=TransactionType.ADJUSTMENT,
+                            price_usd=usd_price,
+                            description=description,
+                            session=uow.session,
+                        )
+                    else:
+                        mutation = await self._balances.debit(
+                            user_id=target_discord_id,
+                            amount=amount,
+                            entry_type=LedgerEntryType.ADJUSTMENT,
+                            transaction_type=TransactionType.ADJUSTMENT,
+                            price_usd=usd_price,
+                            description=description,
+                            session=uow.session,
+                        )
+                break
+            except Exception as exc:
+                if not is_transient_transaction_error(exc) or attempt == 4:
+                    raise
+                self._logger.warning(
+                    "transaction_retry",
+                    attempt=attempt + 1,
+                    error=str(exc),
                 )
-            else:
-                mutation = await self._balances.debit(
-                    user_id=target_discord_id,
-                    amount=amount,
-                    entry_type=LedgerEntryType.ADJUSTMENT,
-                    transaction_type=TransactionType.ADJUSTMENT,
-                    price_usd=usd_price,
-                    description=description,
-                    session=uow.session,
-                )
+                await asyncio.sleep(0.05 * (attempt + 1))
         self._logger.info(
             "admin_adjustment",
             userId=target_discord_id,
@@ -132,19 +146,31 @@ class AdminService:
     async def clear_house_balance(self, actor_id: str) -> HouseTreasuryRecord:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
-        async with self._uow.begin() as uow:
-            treasury = await self._house.get(session=uow.session)
-            amount = SolAmount.from_lamports(max(treasury.sol_balance_lamports, 0))
-            if amount.is_zero():
-                return treasury
-            treasury, _entry = await self._balances.debit_house_reserve(
-                amount=amount,
-                price_usd=usd_price,
-                description=f"Admin cleared house book by {actor_id}",
-                entry_type=LedgerEntryType.ADJUSTMENT,
-                transaction_type=TransactionType.ADJUSTMENT,
-                session=uow.session,
-            )
+        for attempt in range(5):
+            try:
+                async with self._uow.begin() as uow:
+                    treasury = await self._house.get(session=uow.session)
+                    amount = SolAmount.from_lamports(max(treasury.sol_balance_lamports, 0))
+                    if amount.is_zero():
+                        return treasury
+                    treasury, _entry = await self._balances.debit_house_reserve(
+                        amount=amount,
+                        price_usd=usd_price,
+                        description=f"Admin cleared house book by {actor_id}",
+                        entry_type=LedgerEntryType.ADJUSTMENT,
+                        transaction_type=TransactionType.ADJUSTMENT,
+                        session=uow.session,
+                    )
+                break
+            except Exception as exc:
+                if not is_transient_transaction_error(exc) or attempt == 4:
+                    raise
+                self._logger.warning(
+                    "transaction_retry",
+                    attempt=attempt + 1,
+                    error=str(exc),
+                )
+                await asyncio.sleep(0.05 * (attempt + 1))
         self._logger.info(
             "house_balance_cleared",
             actorId=actor_id,
@@ -156,20 +182,32 @@ class AdminService:
     async def fund_house(self, amount: SolAmount, actor_id: str) -> HouseTreasuryRecord:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
-        async with self._uow.begin() as uow:
-            before = await self._house.get(session=uow.session)
-            treasury, _entry = await self._balances.credit_house_reserve(
-                amount=amount,
-                entry_type=LedgerEntryType.ADJUSTMENT,
-                transaction_type=TransactionType.ADJUSTMENT,
-                price_usd=usd_price,
-                description=f"Admin house funding by {actor_id}",
-                session=uow.session,
-            )
-            if self._investors is not None:
-                treasury = await self._investors.on_founder_inflow(
-                    amount, book_before=before.sol_balance_lamports, session=uow.session
+        for attempt in range(5):
+            try:
+                async with self._uow.begin() as uow:
+                    before = await self._house.get(session=uow.session)
+                    treasury, _entry = await self._balances.credit_house_reserve(
+                        amount=amount,
+                        entry_type=LedgerEntryType.ADJUSTMENT,
+                        transaction_type=TransactionType.ADJUSTMENT,
+                        price_usd=usd_price,
+                        description=f"Admin house funding by {actor_id}",
+                        session=uow.session,
+                    )
+                    if self._investors is not None:
+                        treasury = await self._investors.on_founder_inflow(
+                            amount, book_before=before.sol_balance_lamports, session=uow.session
+                        )
+                break
+            except Exception as exc:
+                if not is_transient_transaction_error(exc) or attempt == 4:
+                    raise
+                self._logger.warning(
+                    "transaction_retry",
+                    attempt=attempt + 1,
+                    error=str(exc),
                 )
+                await asyncio.sleep(0.05 * (attempt + 1))
         self._logger.info(
             "house_funded",
             actorId=actor_id,
@@ -207,20 +245,32 @@ class AdminService:
         usd_price = quote.sol_price("USD")
         founder_shares_burned = 0
         try:
-            async with self._uow.begin() as uow:
-                founder_shares_burned = await self._founder_shares_to_burn(
-                    amount, session=uow.session
-                )
-                _treasury, entry = await self._balances.debit_house_reserve(
-                    amount=amount,
-                    price_usd=usd_price,
-                    description=f"House withdrawal by {actor_id} to {wallet}",
-                    entry_type=LedgerEntryType.WITHDRAWAL,
-                    transaction_type=TransactionType.WITHDRAWAL,
-                    session=uow.session,
-                    align_wallet=False,
-                )
-                await self._apply_founder_share_delta(-founder_shares_burned, session=uow.session)
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        founder_shares_burned = await self._founder_shares_to_burn(
+                            amount, session=uow.session
+                        )
+                        _treasury, entry = await self._balances.debit_house_reserve(
+                            amount=amount,
+                            price_usd=usd_price,
+                            description=f"House withdrawal by {actor_id} to {wallet}",
+                            entry_type=LedgerEntryType.WITHDRAWAL,
+                            transaction_type=TransactionType.WITHDRAWAL,
+                            session=uow.session,
+                            align_wallet=False,
+                        )
+                        await self._apply_founder_share_delta(-founder_shares_burned, session=uow.session)
+                    break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
         except InsufficientHouseReserveError as exc:
             raise WithdrawalError("The house book does not have enough SOL for this withdrawal.") from exc
 
@@ -273,17 +323,29 @@ class AdminService:
         founder_shares_burned: int = 0,
     ) -> None:
         try:
-            async with self._uow.begin() as uow:
-                await self._balances.credit_house_reserve(
-                    amount=amount,
-                    entry_type=LedgerEntryType.REFUND,
-                    transaction_type=TransactionType.REFUND,
-                    price_usd=usd_price,
-                    description=f"Refund failed house withdrawal by {actor_id} to {wallet}",
-                    session=uow.session,
-                    align_wallet=False,
-                )
-                await self._apply_founder_share_delta(founder_shares_burned, session=uow.session)
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        await self._balances.credit_house_reserve(
+                            amount=amount,
+                            entry_type=LedgerEntryType.REFUND,
+                            transaction_type=TransactionType.REFUND,
+                            price_usd=usd_price,
+                            description=f"Refund failed house withdrawal by {actor_id} to {wallet}",
+                            session=uow.session,
+                            align_wallet=False,
+                        )
+                        await self._apply_founder_share_delta(founder_shares_burned, session=uow.session)
+                    break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
         except Exception:
             self._logger.exception(
                 "house_withdrawal_refund_failed",

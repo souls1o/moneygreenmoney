@@ -60,7 +60,7 @@ def format_limbo_multiplier(value: Decimal) -> str:
 
 LIMBO_START = Decimal("1.00")
 LIMBO_CRASH_SECONDS = 5.0
-LIMBO_CRASH_STEP = 0.1
+LIMBO_CRASH_STEP = 0.25
 LIMBO_CRASH_FRAMES = 50
 
 

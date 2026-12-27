@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+
 from collections.abc import Sequence
 from datetime import timedelta
 from decimal import ROUND_DOWN, Decimal
 
 from casino.config.settings import Settings
-from casino.db.unit_of_work import UnitOfWorkFactory
+from casino.db.unit_of_work import UnitOfWorkFactory, is_transient_transaction_error
 from casino.domain.enums import LedgerEntryType, RainStatus, TransactionType
 from casino.domain.rain import (
     RAIN_JOIN_STATUS,
@@ -137,22 +139,34 @@ class RainService:
             expires_at=now + timedelta(seconds=duration_seconds),
         )
         with LogContext.bind(userId=creator_id, rainId=rain.rain_id):
-            async with self._uow.begin() as uow:
-                await self._rains.insert(rain, session=uow.session)
-                mutation = await self._balances.debit(
-                    user_id=creator_id,
-                    amount=pot,
-                    entry_type=LedgerEntryType.RAIN,
-                    transaction_type=TransactionType.RAIN,
-                    price_usd=usd_price,
-                    description=f"Rain pot {rain.rain_id}",
-                    game_id=rain.rain_id,
-                    session=uow.session,
-                )
-                rain.ledger_ids.append(mutation.ledger_entry.entry_id)
-                replaced = await self._rains.replace(rain, session=uow.session)
-                if not replaced:
-                    raise RainError("The rain could not be stored.")
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        await self._rains.insert(rain, session=uow.session)
+                        mutation = await self._balances.debit(
+                            user_id=creator_id,
+                            amount=pot,
+                            entry_type=LedgerEntryType.RAIN,
+                            transaction_type=TransactionType.RAIN,
+                            price_usd=usd_price,
+                            description=f"Rain pot {rain.rain_id}",
+                            game_id=rain.rain_id,
+                            session=uow.session,
+                        )
+                        rain.ledger_ids.append(mutation.ledger_entry.entry_id)
+                        replaced = await self._rains.replace(rain, session=uow.session)
+                        if not replaced:
+                            raise RainError("The rain could not be stored.")
+                    break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info(
                 "rain_created",
                 amountLamports=pot.lamports,
@@ -263,28 +277,40 @@ class RainService:
         pot = SolAmount.from_lamports(rain.amount_lamports)
         now = self._clock.now()
         with LogContext.bind(rainId=rain_id):
-            async with self._uow.begin() as uow:
-                current = await self._rains.find_by_id(rain_id, session=uow.session)
-                if current is None:
-                    raise NotFoundError("That rain was not found.")
-                if current.status is not RainStatus.PENDING or current.joiner_ids:
-                    raise RainError("This rain cannot be aborted.")
-                mutation = await self._balances.credit(
-                    user_id=current.creator_id,
-                    amount=pot,
-                    entry_type=LedgerEntryType.REFUND,
-                    transaction_type=TransactionType.REFUND,
-                    price_usd=usd_price,
-                    description=f"Rain abort {rain_id}",
-                    game_id=rain_id,
-                    session=uow.session,
-                )
-                current.ledger_ids.append(mutation.ledger_entry.entry_id)
-                current.status = RainStatus.REFUNDED
-                current.resolved_at = now
-                replaced = await self._rains.replace(current, session=uow.session)
-                if not replaced:
-                    raise RainError("The rain could not be aborted.")
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        current = await self._rains.find_by_id(rain_id, session=uow.session)
+                        if current is None:
+                            raise NotFoundError("That rain was not found.")
+                        if current.status is not RainStatus.PENDING or current.joiner_ids:
+                            raise RainError("This rain cannot be aborted.")
+                        mutation = await self._balances.credit(
+                            user_id=current.creator_id,
+                            amount=pot,
+                            entry_type=LedgerEntryType.REFUND,
+                            transaction_type=TransactionType.REFUND,
+                            price_usd=usd_price,
+                            description=f"Rain abort {rain_id}",
+                            game_id=rain_id,
+                            session=uow.session,
+                        )
+                        current.ledger_ids.append(mutation.ledger_entry.entry_id)
+                        current.status = RainStatus.REFUNDED
+                        current.resolved_at = now
+                        replaced = await self._rains.replace(current, session=uow.session)
+                        if not replaced:
+                            raise RainError("The rain could not be aborted.")
+                    break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info("rain_aborted")
         return current
 
@@ -332,48 +358,60 @@ class RainService:
             claimed.amount_lamports,
         )
         with LogContext.bind(rainId=rain_id):
-            async with self._uow.begin() as uow:
-                current = await self._rains.find_by_id(rain_id, session=uow.session)
-                if current is None:
-                    raise NotFoundError("That rain was not found.")
-                if current.status in {RainStatus.COMPLETED, RainStatus.REFUNDED}:
-                    return current
-                if current.joiner_ids:
-                    for player_id, lamports in split.shares.items():
-                        share = SolAmount.from_lamports(lamports)
-                        if share.is_zero():
-                            continue
-                        mutation = await self._balances.credit(
-                            user_id=player_id,
-                            amount=share,
-                            entry_type=LedgerEntryType.RAIN_PAYOUT,
-                            transaction_type=TransactionType.RAIN_PAYOUT,
-                            price_usd=usd_price,
-                            description=f"Rain share {rain_id}",
-                            game_id=rain_id,
-                            session=uow.session,
-                        )
-                        current.ledger_ids.append(mutation.ledger_entry.entry_id)
-                    current.status = RainStatus.COMPLETED
-                else:
-                    mutation = await self._balances.credit(
-                        user_id=current.creator_id,
-                        amount=pot,
-                        entry_type=LedgerEntryType.REFUND,
-                        transaction_type=TransactionType.REFUND,
-                        price_usd=usd_price,
-                        description=f"Rain refund {rain_id}",
-                        game_id=rain_id,
-                        session=uow.session,
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        current = await self._rains.find_by_id(rain_id, session=uow.session)
+                        if current is None:
+                            raise NotFoundError("That rain was not found.")
+                        if current.status in {RainStatus.COMPLETED, RainStatus.REFUNDED}:
+                            return current
+                        if current.joiner_ids:
+                            for player_id, lamports in split.shares.items():
+                                share = SolAmount.from_lamports(lamports)
+                                if share.is_zero():
+                                    continue
+                                mutation = await self._balances.credit(
+                                    user_id=player_id,
+                                    amount=share,
+                                    entry_type=LedgerEntryType.RAIN_PAYOUT,
+                                    transaction_type=TransactionType.RAIN_PAYOUT,
+                                    price_usd=usd_price,
+                                    description=f"Rain share {rain_id}",
+                                    game_id=rain_id,
+                                    session=uow.session,
+                                )
+                                current.ledger_ids.append(mutation.ledger_entry.entry_id)
+                            current.status = RainStatus.COMPLETED
+                        else:
+                            mutation = await self._balances.credit(
+                                user_id=current.creator_id,
+                                amount=pot,
+                                entry_type=LedgerEntryType.REFUND,
+                                transaction_type=TransactionType.REFUND,
+                                price_usd=usd_price,
+                                description=f"Rain refund {rain_id}",
+                                game_id=rain_id,
+                                session=uow.session,
+                            )
+                            current.ledger_ids.append(mutation.ledger_entry.entry_id)
+                            current.status = RainStatus.REFUNDED
+                        current.payouts_lamports = split.shares
+                        current.fair_digest = split.digest
+                        current.resolved_at = now
+                        replaced = await self._rains.replace(current, session=uow.session)
+                        if not replaced:
+                            raise RainError("The rain could not be settled due to a concurrent update.")
+                    break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
                     )
-                    current.ledger_ids.append(mutation.ledger_entry.entry_id)
-                    current.status = RainStatus.REFUNDED
-                current.payouts_lamports = split.shares
-                current.fair_digest = split.digest
-                current.resolved_at = now
-                replaced = await self._rains.replace(current, session=uow.session)
-                if not replaced:
-                    raise RainError("The rain could not be settled due to a concurrent update.")
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info(
                 "rain_settled",
                 status=current.status.value,

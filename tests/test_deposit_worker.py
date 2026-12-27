@@ -125,6 +125,49 @@ async def test_deposit_worker_skips_old_signatures_on_funded_wallet() -> None:
 
 
 @pytest.mark.asyncio
+async def test_deposit_worker_credits_downtime_signature_after_restart() -> None:
+    clock = FrozenClock()
+    ingested: list[str] = []
+
+    async def ingest_signature(signature, target, payload=None):
+        ingested.append(signature)
+        return None
+
+    deposits = _deposits(
+        [DepositWatchTarget(address="addr1", user_id="1")],
+        ingest=ingest_signature,
+    )
+    now = int(clock.now().timestamp())
+    stored = SimpleNamespace(value=str(now - 6 * 60 * 60))
+
+    async def get_cursor(_name):
+        return stored
+
+    async def set_cursor(*_args, **_kwargs):
+        return None
+
+    async def get_balances(_addresses):
+        return {"addr1": FUNDED}
+
+    async def get_signature_infos(*_args, **_kwargs):
+        return [("sig-downtime", now - 5 * 60 * 60), ("sig-ancient", now - 86_400)]
+
+    rpc = SimpleNamespace(
+        is_configured=True,
+        get_balances=get_balances,
+        get_signature_infos=get_signature_infos,
+    )
+    worker = DepositMonitorWorker(
+        deposits,
+        rpc,
+        SimpleNamespace(get=get_cursor, set=set_cursor),
+        clock,  # type: ignore[arg-type]
+    )
+    await worker.tick()
+    assert ingested == ["sig-downtime"]
+
+
+@pytest.mark.asyncio
 async def test_deposit_worker_credits_oldest_recent_signature_first() -> None:
     clock = FrozenClock()
     ingested: list[str] = []
@@ -185,10 +228,45 @@ async def test_deposit_worker_syncs_house_even_without_user_deposits() -> None:
     deposits = _deposits(
         [DepositWatchTarget(address="house", is_house=True, user_id="house")]
     )
-    rpc = SimpleNamespace(is_configured=True, get_balances=AsyncMock(return_value={}))
+    rpc = SimpleNamespace(
+        is_configured=True,
+        get_balances=AsyncMock(return_value={}),
+        get_signatures=AsyncMock(return_value=[]),
+    )
     worker = DepositMonitorWorker(deposits, rpc, SimpleNamespace(), clock)  # type: ignore[arg-type]
     await worker.tick()
     if worker._house_sync_task is not None:
         await worker._house_sync_task
     deposits.sync_house_wallet.assert_awaited_once()
     rpc.get_balances.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_deposit_worker_ingests_house_wallet_before_align() -> None:
+    clock = FrozenClock()
+    ingested: list[tuple[str, bool]] = []
+
+    async def ingest_signature(signature, target, payload=None):
+        ingested.append((signature, target.is_house))
+        return None
+
+    deposits = _deposits(
+        [DepositWatchTarget(address="house", is_house=True, user_id="house")],
+        ingest=ingest_signature,
+    )
+    now = int(clock.now().timestamp())
+
+    async def get_signature_infos(*_args, **_kwargs):
+        return [("house-deposit", now - 20)]
+
+    rpc = SimpleNamespace(
+        is_configured=True,
+        get_balances=AsyncMock(return_value={}),
+        get_signature_infos=get_signature_infos,
+    )
+    worker = DepositMonitorWorker(deposits, rpc, SimpleNamespace(), clock)  # type: ignore[arg-type]
+    await worker.tick()
+    if worker._house_sync_task is not None:
+        await worker._house_sync_task
+    assert ingested == [("house-deposit", True)]
+    deposits.sync_house_wallet.assert_awaited()

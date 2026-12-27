@@ -6,7 +6,13 @@ from decimal import Decimal
 
 import pytest
 
-from casino.domain.invite import InviteJoinRecord, InviteJoinStatus, InviteLinkRecord, InviteStats
+from casino.domain.invite import (
+    InviteJoinRecord,
+    InviteJoinStatus,
+    InviteLinkRecord,
+    InviteStats,
+    match_offline_invite_joins,
+)
 from casino.discord_bot.presentation.embeds import EmbedFactory
 from casino.services.balance_service import BalanceService
 from casino.services.invite_service import InviteService
@@ -55,6 +61,7 @@ class MemoryInviteRepository:
     async def find_join(self, guild_id: str, invitee_id: str, session=None) -> InviteJoinRecord | None:
         join = self.joins.get((guild_id, invitee_id))
         return deepcopy(join) if join else None
+
 
     async def replace_join(self, join: InviteJoinRecord, session=None) -> bool:
         key = (join.guild_id, join.invitee_id)
@@ -312,3 +319,47 @@ def test_invites_panel_shows_reward_count_and_payout() -> None:
     assert "Unverified" in text
     assert "<@99>" in text
     panel.stop()
+
+
+def test_offline_invite_match_assigns_one_inviter() -> None:
+    matches = match_offline_invite_joins(
+        before_uses={"abc": 1},
+        after_uses={"abc": 3},
+        inviters={"abc": "inviter"},
+        member_ids=["a", "b"],
+    )
+    assert matches == [("a", "abc", "inviter"), ("b", "abc", "inviter")]
+
+
+def test_offline_invite_match_skips_ambiguous_inviters() -> None:
+    matches = match_offline_invite_joins(
+        before_uses={"abc": 0, "xyz": 0},
+        after_uses={"abc": 1, "xyz": 1},
+        inviters={"abc": "one", "xyz": "two"},
+        member_ids=["a", "b"],
+    )
+    assert matches == []
+
+
+def test_offline_invite_match_skips_vanity_mix() -> None:
+    matches = match_offline_invite_joins(
+        before_uses={"abc": 0},
+        after_uses={"abc": 1},
+        inviters={"abc": "inviter"},
+        member_ids=["a"],
+        vanity_delta=1,
+    )
+    assert matches == []
+
+
+@pytest.mark.asyncio
+async def test_offline_verified_join_pays_after_record() -> None:
+    harness = InviteHarness()
+    join = await harness.service.record_join("1", "invitee", "user-code", "inviter")
+    assert join is not None
+    paid = await harness.service.on_verified("1", "invitee")
+    assert paid is not None
+    assert paid.status is InviteJoinStatus.PAID
+    found = await harness.service.find_join("1", "invitee")
+    assert found is not None
+    assert found.is_paid()

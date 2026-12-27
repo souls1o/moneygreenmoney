@@ -23,6 +23,7 @@ from casino.domain.hilo import (
     hilo_chance,
     hilo_includes_tie,
     hilo_next_multiplier,
+    hilo_payout_lamports,
     hilo_settled_multiplier,
 )
 from casino.domain.videopoker import (
@@ -35,12 +36,14 @@ from casino.domain.rocket import (
     ROCKET_STAGES,
     format_rocket_multiplier,
     rocket_multiplier,
+    rocket_payout_lamports,
     rocket_visible_stages,
 )
 from casino.domain.tower import (
     TOWER_FLOORS,
     format_tower_multiplier,
     tower_multiplier,
+    tower_payout_lamports,
     tower_visible_floors,
 )
 from casino.domain.rain import RAIN_JOIN_STATUS, RainJoinEligibility
@@ -394,9 +397,10 @@ class EmbedFactory:
         finished = game.status is GameStatus.COMPLETED
         current = format_mines_multiplier(mines_multiplier(game.mines_count, gems))
         cashout = self._mines_cashout_text(game, gems) if gems else ""
-        header = f"{self._mention(game.creator_id)} · **{game.mines_count}** mines · **{current}x**"
-        if cashout:
-            header += f" · Cash out **{cashout}**"
+        header = (
+            f"{self._mention(game.creator_id)} · **{game.mines_count}** mines · "
+            f"{self._multiplier_cashout_label(current, cashout)}"
+        )
         lines = [header]
         if finished:
             change = self._player_balance_change(game, game.creator_id)
@@ -606,11 +610,19 @@ class EmbedFactory:
         floors = len(game.tower_picks)
         playing = game.status is GameStatus.ACTIVE
         finished = game.status is GameStatus.COMPLETED
-        current = format_tower_multiplier(tower_multiplier(game.tower_tiles or 2, floors))
+        cleared = int(game.tower_hit) if finished and game.tower_hit is not None else floors
+        tiles = max(int(game.tower_tiles), 2)
+        current = format_tower_multiplier(tower_multiplier(tiles, cleared))
+        cashout = (
+            self._cashout_fiat_text(game, tower_payout_lamports(game.bet_amount_lamports, tiles, cleared))
+            if cleared
+            else ""
+        )
         difficulty = game.tower_difficulty.title() if game.tower_difficulty else "Tower"
         current_floor = min(floors + 1, TOWER_FLOORS) if playing else floors
         lines = [
-            f"{self._mention(game.creator_id)} · **{difficulty}** · floor **{current_floor}/{TOWER_FLOORS}** · **{current}x**"
+            f"{self._mention(game.creator_id)} · **{difficulty}** · floor **{current_floor}/{TOWER_FLOORS}** · "
+            f"{self._multiplier_cashout_label(current, cashout)}"
         ]
         if finished:
             change = self._player_balance_change(game, game.creator_id)
@@ -667,10 +679,19 @@ class EmbedFactory:
         steps = int(game.rocket_steps)
         playing = game.status is GameStatus.ACTIVE
         finished = game.status is GameStatus.COMPLETED
-        current = format_rocket_multiplier(rocket_multiplier(game.rocket_difficulty or "easy", steps))
+        difficulty_key = game.rocket_difficulty or "easy"
+        current = format_rocket_multiplier(rocket_multiplier(difficulty_key, steps))
+        cashout = (
+            self._cashout_fiat_text(
+                game, rocket_payout_lamports(game.bet_amount_lamports, difficulty_key, steps)
+            )
+            if steps
+            else ""
+        )
         difficulty = game.rocket_difficulty.title() if game.rocket_difficulty else "Rocket"
         lines = [
-            f"{self._mention(game.creator_id)} · **{difficulty}** · stage **{steps}/{ROCKET_STAGES}** · **{current}x**"
+            f"{self._mention(game.creator_id)} · **{difficulty}** · stage **{steps}/{ROCKET_STAGES}** · "
+            f"{self._multiplier_cashout_label(current, cashout)}"
         ]
         if finished:
             change = self._player_balance_change(game, game.creator_id)
@@ -758,8 +779,16 @@ class EmbedFactory:
         current_rank = ranks[-1] if ranks else 7
         current_suit = suits[-1] if suits else 0
         current = hilo_card_label(current_rank, current_suit)
+        settled_guesses = guesses[: int(game.hilo_hit)] if finished and game.hilo_hit is not None else guesses
         multiplier = format_hilo_multiplier(
             hilo_settled_multiplier(ranks, guesses, game.hilo_hit if finished else None)
+        )
+        cashout = (
+            self._cashout_fiat_text(
+                game, hilo_payout_lamports(game.bet_amount_lamports, ranks, settled_guesses)
+            )
+            if settled_guesses
+            else ""
         )
         steps = len(guesses)
         path: list[str] = []
@@ -772,7 +801,7 @@ class EmbedFactory:
             else:
                 path.append(f"**{label}**")
         lines = [
-            f"{self._mention(game.creator_id)} · **{current}** · **{multiplier}x** · {steps} guess{'es' if steps != 1 else ''}"
+            f"{self._mention(game.creator_id)} · **{current}** · {self._multiplier_cashout_label(multiplier, cashout)} · {steps} guess{'es' if steps != 1 else ''}"
         ]
         if path:
             lines.append(" ".join(path))
@@ -3248,8 +3277,12 @@ class EmbedFactory:
         return game.can_call_house_seat(max_house=1, seat=0)
 
     def _mines_cashout_text(self, game: GameRecord, gems: int) -> str:
+        return self._cashout_fiat_text(
+            game, mines_payout_lamports(game.bet_amount_lamports, game.mines_count, gems)
+        )
+
+    def _cashout_fiat_text(self, game: GameRecord, payout_lamports: int) -> str:
         math = self._container.math
-        payout_lamports = mines_payout_lamports(game.bet_amount_lamports, game.mines_count, gems)
         if game.bet_amount_lamports:
             payout_fiat = (
                 game.bet_amount_fiat * Decimal(payout_lamports) / Decimal(game.bet_amount_lamports)
@@ -3261,6 +3294,11 @@ class EmbedFactory:
             return native
         payout_usd = game.stake_usd() * Decimal(payout_lamports) / Decimal(game.bet_amount_lamports)
         return f"{native} ({math.format_fiat_symbol(payout_usd, 'USD')})"
+
+    def _multiplier_cashout_label(self, multiplier: str, cashout: str) -> str:
+        if cashout:
+            return f"**{multiplier}x ({cashout})**"
+        return f"**{multiplier}x**"
 
     def _wager_usd(self, game: GameRecord) -> str:
         math = self._container.math

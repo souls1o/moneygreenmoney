@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+
 from dataclasses import dataclass
 
-from casino.db.unit_of_work import UnitOfWorkFactory
+from casino.db.unit_of_work import UnitOfWorkFactory, is_transient_transaction_error
 from casino.domain.enums import LedgerEntryType, TransactionType
 from casino.domain.records import UserRecord
 from casino.errors import ValidationError
@@ -44,25 +46,37 @@ class TipService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=sender_id):
-            async with self._uow.begin() as uow:
-                sender_mut = await self._balances.debit(
-                    user_id=sender_id,
-                    amount=amount,
-                    entry_type=LedgerEntryType.TIP,
-                    transaction_type=TransactionType.TIP,
-                    price_usd=usd_price,
-                    description=f"Tip to {recipient_id}",
-                    session=uow.session,
-                )
-                recipient_mut = await self._balances.credit(
-                    user_id=recipient_id,
-                    amount=amount,
-                    entry_type=LedgerEntryType.TIP,
-                    transaction_type=TransactionType.TIP,
-                    price_usd=usd_price,
-                    description=f"Tip from {sender_id}",
-                    session=uow.session,
-                )
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        sender_mut = await self._balances.debit(
+                            user_id=sender_id,
+                            amount=amount,
+                            entry_type=LedgerEntryType.TIP,
+                            transaction_type=TransactionType.TIP,
+                            price_usd=usd_price,
+                            description=f"Tip to {recipient_id}",
+                            session=uow.session,
+                        )
+                        recipient_mut = await self._balances.credit(
+                            user_id=recipient_id,
+                            amount=amount,
+                            entry_type=LedgerEntryType.TIP,
+                            transaction_type=TransactionType.TIP,
+                            price_usd=usd_price,
+                            description=f"Tip from {sender_id}",
+                            session=uow.session,
+                        )
+                    break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info(
                 "tip_sent",
                 recipientId=recipient_id,

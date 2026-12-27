@@ -50,3 +50,36 @@ class InviteStats:
     paid_usd: Decimal
     unverified_ids: tuple[str, ...] = ()
     invite_url: str | None = None
+
+
+def match_offline_invite_joins(
+    *,
+    before_uses: dict[str, int],
+    after_uses: dict[str, int],
+    inviters: dict[str, str | None],
+    member_ids: list[str],
+    vanity_delta: int = 0,
+) -> list[tuple[str, str, str | None]]:
+    """Match members who joined while offline when the inviter is unambiguous."""
+    if vanity_delta > 0 or not member_ids:
+        return []
+    deltas: dict[str, int] = {}
+    for code, uses in after_uses.items():
+        delta = int(uses) - int(before_uses.get(code, 0))
+        if delta > 0:
+            deltas[code] = delta
+    missing = [code for code in before_uses if code not in after_uses]
+    if missing:
+        if len(missing) == 1 and not deltas and len(member_ids) == 1:
+            code = missing[0]
+            return [(member_ids[0], code, inviters.get(code))]
+        return []
+    total = sum(deltas.values())
+    if total <= 0 or total != len(member_ids):
+        return []
+    owners = {inviters.get(code) for code in deltas}
+    if len(deltas) == 1 or len(owners) == 1:
+        code = next(iter(deltas))
+        inviter_id = inviters.get(code)
+        return [(member_id, code, inviter_id) for member_id in member_ids]
+    return []

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+
 from decimal import Decimal
 
 from motor.motor_asyncio import AsyncIOMotorClientSession
 
 from casino.config.settings import Settings
-from casino.db.unit_of_work import UnitOfWorkFactory
+from casino.db.unit_of_work import UnitOfWorkFactory, is_transient_transaction_error
 from casino.domain.enums import LedgerEntryType, TransactionType
 from casino.domain.investor import (
     InvestorPosition,
@@ -62,8 +64,20 @@ class InvestorService:
 
     async def position(self, user_id: str) -> InvestorPosition:
         user = await self._users.get_or_create(user_id)
-        async with self._uow.begin() as uow:
-            treasury = await self.ensure_capitalized(session=uow.session)
+        for attempt in range(5):
+            try:
+                async with self._uow.begin() as uow:
+                    treasury = await self.ensure_capitalized(session=uow.session)
+                break
+            except Exception as exc:
+                if not is_transient_transaction_error(exc) or attempt == 4:
+                    raise
+                self._logger.warning(
+                    "transaction_retry",
+                    attempt=attempt + 1,
+                    error=str(exc),
+                )
+                await asyncio.sleep(0.05 * (attempt + 1))
         handle, ev = await self._forecast()
         return self._position_for(user, treasury, human_handle_lamports=handle, house_ev_lamports=ev)
 
@@ -76,37 +90,49 @@ class InvestorService:
         usd_price = quote.sol_price("USD")
         self._validation.validate_invest(self._math.sol_to_fiat(amount, usd_price))
         await self._users.get_or_create(user_id)
-        async with self._uow.begin() as uow:
-            treasury = await self.ensure_capitalized(session=uow.session)
-            book = treasury.sol_balance_lamports
-            pool = treasury.pool_shares()
-            if book <= 0 or pool <= 0:
-                raise InvestorError("The house book is empty. An admin must fund it before investors can buy in.")
-            minted = shares_to_mint(amount.lamports, book, pool)
-            if minted <= 0:
-                raise InvestorError("That amount is too small to mint house shares at the current NAV.")
-            await self._balances.debit(
-                user_id=user_id,
-                amount=amount,
-                entry_type=LedgerEntryType.INVEST,
-                transaction_type=TransactionType.INVEST,
-                price_usd=usd_price,
-                description="Invest in house book",
-                session=uow.session,
-            )
-            await self._balances.credit_house_reserve(
-                amount=amount,
-                entry_type=LedgerEntryType.INVEST,
-                transaction_type=TransactionType.INVEST,
-                price_usd=usd_price,
-                description=f"Investor deposit from {user_id}",
-                session=uow.session,
-            )
-            await self._house.adjust_shares(investor_delta=minted, now=self._clock.now(), session=uow.session)
-            user = await self._user_repo.add_investor_shares(
-                user_id, minted, self._clock.now(), session=uow.session
-            )
-            treasury = await self._house.get(session=uow.session)
+        for attempt in range(5):
+            try:
+                async with self._uow.begin() as uow:
+                    treasury = await self.ensure_capitalized(session=uow.session)
+                    book = treasury.sol_balance_lamports
+                    pool = treasury.pool_shares()
+                    if book <= 0 or pool <= 0:
+                        raise InvestorError("The house book is empty. An admin must fund it before investors can buy in.")
+                    minted = shares_to_mint(amount.lamports, book, pool)
+                    if minted <= 0:
+                        raise InvestorError("That amount is too small to mint house shares at the current NAV.")
+                    await self._balances.debit(
+                        user_id=user_id,
+                        amount=amount,
+                        entry_type=LedgerEntryType.INVEST,
+                        transaction_type=TransactionType.INVEST,
+                        price_usd=usd_price,
+                        description="Invest in house book",
+                        session=uow.session,
+                    )
+                    await self._balances.credit_house_reserve(
+                        amount=amount,
+                        entry_type=LedgerEntryType.INVEST,
+                        transaction_type=TransactionType.INVEST,
+                        price_usd=usd_price,
+                        description=f"Investor deposit from {user_id}",
+                        session=uow.session,
+                    )
+                    await self._house.adjust_shares(investor_delta=minted, now=self._clock.now(), session=uow.session)
+                    user = await self._user_repo.add_investor_shares(
+                        user_id, minted, self._clock.now(), session=uow.session
+                    )
+                    treasury = await self._house.get(session=uow.session)
+                break
+            except Exception as exc:
+                if not is_transient_transaction_error(exc) or attempt == 4:
+                    raise
+                self._logger.warning(
+                    "transaction_retry",
+                    attempt=attempt + 1,
+                    error=str(exc),
+                )
+                await asyncio.sleep(0.05 * (attempt + 1))
         handle, ev = await self._forecast()
         self._logger.info(
             "investor_deposit",
@@ -125,42 +151,54 @@ class InvestorService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         await self._users.get_or_create(user_id)
-        async with self._uow.begin() as uow:
-            treasury = await self.ensure_capitalized(session=uow.session)
-            user = await self._user_repo.find_by_discord_id(user_id, session=uow.session)
-            if user is None:
-                raise InvestorError("You do not have an investor stake.")
-            burned, paid = redeem(
-                amount.lamports,
-                treasury.sol_balance_lamports,
-                treasury.pool_shares(),
-                user.investor_shares,
-            )
-            if burned <= 0 or paid <= 0:
-                raise InvestorError("You do not have enough house shares, or the house book has no free cash.")
-            payout = SolAmount.from_lamports(paid)
-            await self._balances.debit_house_reserve(
-                amount=payout,
-                price_usd=usd_price,
-                description=f"Investor withdrawal to {user_id}",
-                entry_type=LedgerEntryType.DIVEST,
-                transaction_type=TransactionType.DIVEST,
-                session=uow.session,
-            )
-            await self._balances.credit(
-                user_id=user_id,
-                amount=payout,
-                entry_type=LedgerEntryType.DIVEST,
-                transaction_type=TransactionType.DIVEST,
-                price_usd=usd_price,
-                description="Withdraw investor stake to balance",
-                session=uow.session,
-            )
-            await self._house.adjust_shares(investor_delta=-burned, now=self._clock.now(), session=uow.session)
-            user = await self._user_repo.remove_investor_shares(
-                user_id, burned, self._clock.now(), session=uow.session
-            )
-            treasury = await self._house.get(session=uow.session)
+        for attempt in range(5):
+            try:
+                async with self._uow.begin() as uow:
+                    treasury = await self.ensure_capitalized(session=uow.session)
+                    user = await self._user_repo.find_by_discord_id(user_id, session=uow.session)
+                    if user is None:
+                        raise InvestorError("You do not have an investor stake.")
+                    burned, paid = redeem(
+                        amount.lamports,
+                        treasury.sol_balance_lamports,
+                        treasury.pool_shares(),
+                        user.investor_shares,
+                    )
+                    if burned <= 0 or paid <= 0:
+                        raise InvestorError("You do not have enough house shares, or the house book has no free cash.")
+                    payout = SolAmount.from_lamports(paid)
+                    await self._balances.debit_house_reserve(
+                        amount=payout,
+                        price_usd=usd_price,
+                        description=f"Investor withdrawal to {user_id}",
+                        entry_type=LedgerEntryType.DIVEST,
+                        transaction_type=TransactionType.DIVEST,
+                        session=uow.session,
+                    )
+                    await self._balances.credit(
+                        user_id=user_id,
+                        amount=payout,
+                        entry_type=LedgerEntryType.DIVEST,
+                        transaction_type=TransactionType.DIVEST,
+                        price_usd=usd_price,
+                        description="Withdraw investor stake to balance",
+                        session=uow.session,
+                    )
+                    await self._house.adjust_shares(investor_delta=-burned, now=self._clock.now(), session=uow.session)
+                    user = await self._user_repo.remove_investor_shares(
+                        user_id, burned, self._clock.now(), session=uow.session
+                    )
+                    treasury = await self._house.get(session=uow.session)
+                break
+            except Exception as exc:
+                if not is_transient_transaction_error(exc) or attempt == 4:
+                    raise
+                self._logger.warning(
+                    "transaction_retry",
+                    attempt=attempt + 1,
+                    error=str(exc),
+                )
+                await asyncio.sleep(0.05 * (attempt + 1))
         handle, ev = await self._forecast()
         self._logger.info(
             "investor_withdraw",

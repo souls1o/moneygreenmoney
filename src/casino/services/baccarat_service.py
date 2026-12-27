@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+
 from datetime import timedelta
 from decimal import Decimal
 
 from casino.config.settings import Settings
-from casino.db.unit_of_work import UnitOfWorkFactory
+from casino.db.unit_of_work import UnitOfWorkFactory, is_transient_transaction_error
 from casino.domain.baccarat import (
     BACCARAT_REVEAL_SECONDS,
     BACCARAT_SECONDS,
@@ -136,56 +138,68 @@ class BaccaratService:
         profit = SolAmount.from_lamports(profit_lamports(bet.lamports, side))
         now = self._clock.now()
         with LogContext.bind(userId=player_id, baccaratId=baccarat_id):
-            async with self._uow.begin() as uow:
-                current = await self._tables.find_by_id(baccarat_id, session=uow.session)
-                if current is None:
-                    raise NotFoundError("That baccarat table was not found.")
-                if not current.is_open():
-                    raise BaccaratError("This round is not accepting bets.")
-                if current.expires_at is not None and current.expires_at <= now:
-                    raise BaccaratError("Betting has closed for this round.")
-                if current.has_bet(player_id):
-                    raise BaccaratError("You already have a bet this round.")
-                await self._require_house_cap(current.reserved_total(), profit.lamports)
-                debit = await self._balances.debit(
-                    user_id=player_id,
-                    amount=bet,
-                    entry_type=LedgerEntryType.BET,
-                    transaction_type=TransactionType.BET,
-                    price_usd=usd_price,
-                    description=f"Baccarat {side.label()} {baccarat_id}",
-                    game_id=baccarat_id,
-                    session=uow.session,
-                )
-                current.ledger_ids.append(debit.ledger_entry.entry_id)
+            for attempt in range(5):
                 try:
-                    _treasury, house_bet = await self._balances.debit_house_reserve(
-                        amount=profit,
-                        price_usd=usd_price,
-                        description=f"House baccarat {baccarat_id}",
-                        game_id=baccarat_id,
-                        session=uow.session,
+                    async with self._uow.begin() as uow:
+                        current = await self._tables.find_by_id(baccarat_id, session=uow.session)
+                        if current is None:
+                            raise NotFoundError("That baccarat table was not found.")
+                        if not current.is_open():
+                            raise BaccaratError("This round is not accepting bets.")
+                        if current.expires_at is not None and current.expires_at <= now:
+                            raise BaccaratError("Betting has closed for this round.")
+                        if current.has_bet(player_id):
+                            raise BaccaratError("You already have a bet this round.")
+                        await self._require_house_cap(current.reserved_total(), profit.lamports)
+                        debit = await self._balances.debit(
+                            user_id=player_id,
+                            amount=bet,
+                            entry_type=LedgerEntryType.BET,
+                            transaction_type=TransactionType.BET,
+                            price_usd=usd_price,
+                            description=f"Baccarat {side.label()} {baccarat_id}",
+                            game_id=baccarat_id,
+                            session=uow.session,
+                        )
+                        current.ledger_ids.append(debit.ledger_entry.entry_id)
+                        try:
+                            _treasury, house_bet = await self._balances.debit_house_reserve(
+                                amount=profit,
+                                price_usd=usd_price,
+                                description=f"House baccarat {baccarat_id}",
+                                game_id=baccarat_id,
+                                session=uow.session,
+                            )
+                        except InsufficientHouseReserveError as exc:
+                            raise BaccaratError(
+                                "The house book does not have enough SOL for that bet."
+                            ) from exc
+                        current.ledger_ids.append(house_bet.entry_id)
+                        current.bets_lamports[player_id] = bet.lamports
+                        current.bets_sides[player_id] = side.value
+                        current.reserved_lamports[player_id] = profit.lamports
+                        fair = await self._users.ensure_fairness(player_id, session=uow.session)
+                        if fair.fair_client_seed:
+                            current.client_seeds[player_id] = fair.fair_client_seed
+                            current.client_seed = combined_client_seed(
+                                current.client_seeds, list(current.bets_lamports)
+                            )
+                        if current.opener_id is None:
+                            current.opener_id = player_id
+                            current.expires_at = now + timedelta(seconds=BACCARAT_SECONDS)
+                        replaced = await self._tables.replace(current, session=uow.session)
+                        if not replaced:
+                            raise BaccaratError("That table changed. Try again.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
                     )
-                except InsufficientHouseReserveError as exc:
-                    raise BaccaratError(
-                        "The house book does not have enough SOL for that bet."
-                    ) from exc
-                current.ledger_ids.append(house_bet.entry_id)
-                current.bets_lamports[player_id] = bet.lamports
-                current.bets_sides[player_id] = side.value
-                current.reserved_lamports[player_id] = profit.lamports
-                fair = await self._users.ensure_fairness(player_id, session=uow.session)
-                if fair.fair_client_seed:
-                    current.client_seeds[player_id] = fair.fair_client_seed
-                    current.client_seed = combined_client_seed(
-                        current.client_seeds, list(current.bets_lamports)
-                    )
-                if current.opener_id is None:
-                    current.opener_id = player_id
-                    current.expires_at = now + timedelta(seconds=BACCARAT_SECONDS)
-                replaced = await self._tables.replace(current, session=uow.session)
-                if not replaced:
-                    raise BaccaratError("That table changed. Try again.")
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info(
                 "baccarat_bet",
                 amountLamports=bet.lamports,
@@ -243,38 +257,50 @@ class BaccaratService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(baccaratId=baccarat_id):
-            async with self._uow.begin() as uow:
-                current = await self._tables.find_by_id(baccarat_id, session=uow.session)
-                if current is None:
-                    raise NotFoundError("That baccarat table was not found.")
-                if current.status in {
-                    BaccaratStatus.SHOWING,
-                    BaccaratStatus.COMPLETED,
-                    BaccaratStatus.REFUNDED,
-                }:
-                    return current
-                if not current.bets_lamports:
-                    current.status = BaccaratStatus.SHOWING
-                    current.reveal_until = now + timedelta(seconds=BACCARAT_REVEAL_SECONDS)
-                else:
-                    if not current.server_seed:
-                        raise BaccaratError("This table is missing its server seed.")
-                    fair = self._rng.resolve_baccarat(
-                        current.server_seed,
-                        current.client_seed,
-                        current.nonce,
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        current = await self._tables.find_by_id(baccarat_id, session=uow.session)
+                        if current is None:
+                            raise NotFoundError("That baccarat table was not found.")
+                        if current.status in {
+                            BaccaratStatus.SHOWING,
+                            BaccaratStatus.COMPLETED,
+                            BaccaratStatus.REFUNDED,
+                        }:
+                            return current
+                        if not current.bets_lamports:
+                            current.status = BaccaratStatus.SHOWING
+                            current.reveal_until = now + timedelta(seconds=BACCARAT_REVEAL_SECONDS)
+                        else:
+                            if not current.server_seed:
+                                raise BaccaratError("This table is missing its server seed.")
+                            fair = self._rng.resolve_baccarat(
+                                current.server_seed,
+                                current.client_seed,
+                                current.nonce,
+                            )
+                            await self._pay_round(current, fair.deal, usd_price, now, session=uow.session)
+                            current.fair_digest = fair.digest
+                            current.player_cards = list(fair.deal.player_cards)
+                            current.banker_cards = list(fair.deal.banker_cards)
+                            current.outcome = fair.deal.outcome
+                            current.status = BaccaratStatus.SHOWING
+                            current.reveal_until = now + timedelta(seconds=BACCARAT_REVEAL_SECONDS)
+                        current.resolved_at = now
+                        replaced = await self._tables.replace(current, session=uow.session)
+                        if not replaced:
+                            raise BaccaratError("The table could not be settled.")
+                        break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
                     )
-                    await self._pay_round(current, fair.deal, usd_price, now, session=uow.session)
-                    current.fair_digest = fair.digest
-                    current.player_cards = list(fair.deal.player_cards)
-                    current.banker_cards = list(fair.deal.banker_cards)
-                    current.outcome = fair.deal.outcome
-                    current.status = BaccaratStatus.SHOWING
-                    current.reveal_until = now + timedelta(seconds=BACCARAT_REVEAL_SECONDS)
-                current.resolved_at = now
-                replaced = await self._tables.replace(current, session=uow.session)
-                if not replaced:
-                    raise BaccaratError("The table could not be settled.")
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info(
                 "baccarat_settled",
                 status=current.status.value,

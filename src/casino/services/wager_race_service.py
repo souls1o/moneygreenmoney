@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+
 from decimal import ROUND_DOWN, Decimal
 
 from pymongo.errors import DuplicateKeyError
 
-from casino.db.unit_of_work import UnitOfWorkFactory
+from casino.db.unit_of_work import UnitOfWorkFactory, is_transient_transaction_error
 from casino.domain.enums import GameType, LedgerEntryType, TransactionType, WagerRaceStatus
 from casino.domain.records import HOUSE_USER_ID, WagerRaceRecord
 from casino.domain.wager_race import (
@@ -199,56 +201,68 @@ class WagerRaceService:
     async def settle(self, race_id: str) -> WagerRaceRecord:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
-        async with self._uow.begin() as uow:
-            race = await self._races.find_by_id(race_id, session=uow.session)
-            if race is None:
-                raise NotFoundError("That wager race was not found.")
-            if race.status is WagerRaceStatus.COMPLETED:
-                return race
-            now = self._clock.now()
-            race.status = WagerRaceStatus.SETTLING
-            ranked = race.ranked()
-            race.place_ids = [user_id for user_id, _wager in ranked]
-            treasury = await self._house.get(session=uow.session)
-            available = treasury.sol_balance_lamports
-            for place, (user_id, _wager) in enumerate(ranked, start=1):
-                prize = min(race.prize_for_place(place), available)
-                if prize <= 0:
-                    continue
-                amount = SolAmount.from_lamports(prize)
-                try:
-                    _book, debit = await self._balances.debit_house_reserve(
-                        amount=amount,
-                        price_usd=usd_price,
-                        description=f"Wager race {race.race_id} place {place}",
-                        game_id=race.race_id,
-                        entry_type=LedgerEntryType.WAGER_RACE,
-                        transaction_type=TransactionType.WAGER_RACE,
-                        session=uow.session,
-                    )
-                except InsufficientHouseReserveError:
-                    break
-                race.ledger_ids.append(debit.entry_id)
-                credit = await self._balances.credit(
-                    user_id=user_id,
-                    amount=amount,
-                    entry_type=LedgerEntryType.WAGER_RACE,
-                    transaction_type=TransactionType.WAGER_RACE,
-                    price_usd=usd_price,
-                    description=f"Wager race place {place} {race.race_id}",
-                    game_id=race.race_id,
-                    session=uow.session,
+        for attempt in range(5):
+            try:
+                async with self._uow.begin() as uow:
+                    race = await self._races.find_by_id(race_id, session=uow.session)
+                    if race is None:
+                        raise NotFoundError("That wager race was not found.")
+                    if race.status is WagerRaceStatus.COMPLETED:
+                        return race
+                    now = self._clock.now()
+                    race.status = WagerRaceStatus.SETTLING
+                    ranked = race.ranked()
+                    race.place_ids = [user_id for user_id, _wager in ranked]
+                    treasury = await self._house.get(session=uow.session)
+                    available = treasury.sol_balance_lamports
+                    for place, (user_id, _wager) in enumerate(ranked, start=1):
+                        prize = min(race.prize_for_place(place), available)
+                        if prize <= 0:
+                            continue
+                        amount = SolAmount.from_lamports(prize)
+                        try:
+                            _book, debit = await self._balances.debit_house_reserve(
+                                amount=amount,
+                                price_usd=usd_price,
+                                description=f"Wager race {race.race_id} place {place}",
+                                game_id=race.race_id,
+                                entry_type=LedgerEntryType.WAGER_RACE,
+                                transaction_type=TransactionType.WAGER_RACE,
+                                session=uow.session,
+                            )
+                        except InsufficientHouseReserveError:
+                            break
+                        race.ledger_ids.append(debit.entry_id)
+                        credit = await self._balances.credit(
+                            user_id=user_id,
+                            amount=amount,
+                            entry_type=LedgerEntryType.WAGER_RACE,
+                            transaction_type=TransactionType.WAGER_RACE,
+                            price_usd=usd_price,
+                            description=f"Wager race place {place} {race.race_id}",
+                            game_id=race.race_id,
+                            session=uow.session,
+                        )
+                        race.ledger_ids.append(credit.ledger_entry.entry_id)
+                        race.payouts_lamports[user_id] = prize
+                        available -= prize
+                    race.status = WagerRaceStatus.COMPLETED
+                    race.settled_at = now
+                    replaced = await self._races.replace(race, session=uow.session)
+                    if not replaced:
+                        current = await self._races.find_by_id(race_id, session=uow.session)
+                        if current is not None:
+                            return current
+                break
+            except Exception as exc:
+                if not is_transient_transaction_error(exc) or attempt == 4:
+                    raise
+                self._logger.warning(
+                    "transaction_retry",
+                    attempt=attempt + 1,
+                    error=str(exc),
                 )
-                race.ledger_ids.append(credit.ledger_entry.entry_id)
-                race.payouts_lamports[user_id] = prize
-                available -= prize
-            race.status = WagerRaceStatus.COMPLETED
-            race.settled_at = now
-            replaced = await self._races.replace(race, session=uow.session)
-            if not replaced:
-                current = await self._races.find_by_id(race_id, session=uow.session)
-                if current is not None:
-                    return current
+                await asyncio.sleep(0.05 * (attempt + 1))
         self._logger.info(
             "wager_race_settled",
             raceId=race.race_id,

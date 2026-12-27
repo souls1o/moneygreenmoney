@@ -4,7 +4,7 @@ import asyncio
 from dataclasses import dataclass
 
 from casino.config.settings import Settings
-from casino.db.unit_of_work import UnitOfWorkFactory
+from casino.db.unit_of_work import UnitOfWorkFactory, is_transient_transaction_error
 from casino.domain.enums import LedgerEntryType, TransactionType
 from casino.domain.records import UserRecord
 from casino.errors import ConfigurationError, FeatureDisabledError, ValidationError, WithdrawalError
@@ -93,17 +93,29 @@ class WithdrawalService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(userId=discord_id):
-            async with self._uow.begin() as uow:
-                mutation = await self._balances.debit(
-                    user_id=discord_id,
-                    amount=amount,
-                    entry_type=LedgerEntryType.WITHDRAWAL,
-                    transaction_type=TransactionType.WITHDRAWAL,
-                    price_usd=usd_price,
-                    description=f"SOL withdrawal to {wallet}",
-                    withdrawn=True,
-                    session=uow.session,
-                )
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        mutation = await self._balances.debit(
+                            user_id=discord_id,
+                            amount=amount,
+                            entry_type=LedgerEntryType.WITHDRAWAL,
+                            transaction_type=TransactionType.WITHDRAWAL,
+                            price_usd=usd_price,
+                            description=f"SOL withdrawal to {wallet}",
+                            withdrawn=True,
+                            session=uow.session,
+                        )
+                    break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(0.05 * (attempt + 1))
             try:
                 signature = await self._rpc.send_from_super(wallet, payout)
             except SolanaTransferUnconfirmedError as exc:
@@ -218,17 +230,29 @@ class WithdrawalService:
         last_error: Exception | None = None
         for attempt in range(3):
             try:
-                async with self._uow.begin() as uow:
-                    await self._balances.credit(
-                        user_id=discord_id,
-                        amount=amount,
-                        entry_type=LedgerEntryType.REFUND,
-                        transaction_type=TransactionType.REFUND,
-                        price_usd=usd_price,
-                        description=f"Refund failed withdrawal to {wallet}",
-                        withdrawn_refund=amount,
-                        session=uow.session,
-                    )
+                for attempt in range(5):
+                    try:
+                        async with self._uow.begin() as uow:
+                            await self._balances.credit(
+                                user_id=discord_id,
+                                amount=amount,
+                                entry_type=LedgerEntryType.REFUND,
+                                transaction_type=TransactionType.REFUND,
+                                price_usd=usd_price,
+                                description=f"Refund failed withdrawal to {wallet}",
+                                withdrawn_refund=amount,
+                                session=uow.session,
+                            )
+                        break
+                    except Exception as exc:
+                        if not is_transient_transaction_error(exc) or attempt == 4:
+                            raise
+                        self._logger.warning(
+                            "transaction_retry",
+                            attempt=attempt + 1,
+                            error=str(exc),
+                        )
+                        await asyncio.sleep(0.05 * (attempt + 1))
                 return
             except Exception as exc:
                 last_error = exc

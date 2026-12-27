@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+
 from decimal import Decimal
 
-from casino.db.unit_of_work import UnitOfWorkFactory
+from casino.db.unit_of_work import UnitOfWorkFactory, is_transient_transaction_error
 from casino.domain.enums import LedgerEntryType, TransactionType
 from casino.domain.invite import (
     INVITE_REWARD_USD,
@@ -164,6 +166,9 @@ class InviteService:
     async def pending_joins(self, guild_id: str) -> list[InviteJoinRecord]:
         return await self._invites.list_pending(guild_id)
 
+    async def find_join(self, guild_id: str, invitee_id: str) -> InviteJoinRecord | None:
+        return await self._invites.find_join(guild_id, invitee_id)
+
     async def stats(self, guild_id: str, user_id: str) -> InviteStats:
         await self._users.get_or_create(user_id)
         joins = await self._invites.list_for_inviter(guild_id, user_id)
@@ -189,60 +194,72 @@ class InviteService:
             return join
         await self._users.get_or_create(join.inviter_id)
         try:
-            async with self._uow.begin() as uow:
-                current = await self._invites.find_join(join.guild_id, join.invitee_id, session=uow.session)
-                if current is None:
-                    return join
-                if current.is_paid():
-                    return current
-                if current.verified_at is None:
-                    return current
-                now = self._clock.now()
-                claimed = await self._invites.claim_payout(
-                    current.guild_id,
-                    current.invitee_id,
-                    paid_at=now,
-                    payout_lamports=amount.lamports,
-                    payout_usd=self._reward_usd,
-                    session=uow.session,
-                )
-                if claimed is None:
-                    latest = await self._invites.find_join(
-                        current.guild_id, current.invitee_id, session=uow.session
-                    )
-                    return latest or current
+            for attempt in range(5):
                 try:
-                    _book, debit = await self._balances.debit_house_reserve(
-                        amount=amount,
-                        price_usd=usd_price,
-                        description=f"Invite reward for {claimed.invitee_id}",
-                        entry_type=LedgerEntryType.INVITE,
-                        transaction_type=TransactionType.INVITE,
-                        session=uow.session,
+                    async with self._uow.begin() as uow:
+                        current = await self._invites.find_join(join.guild_id, join.invitee_id, session=uow.session)
+                        if current is None:
+                            return join
+                        if current.is_paid():
+                            return current
+                        if current.verified_at is None:
+                            return current
+                        now = self._clock.now()
+                        claimed = await self._invites.claim_payout(
+                            current.guild_id,
+                            current.invitee_id,
+                            paid_at=now,
+                            payout_lamports=amount.lamports,
+                            payout_usd=self._reward_usd,
+                            session=uow.session,
+                        )
+                        if claimed is None:
+                            latest = await self._invites.find_join(
+                                current.guild_id, current.invitee_id, session=uow.session
+                            )
+                            return latest or current
+                        try:
+                            _book, debit = await self._balances.debit_house_reserve(
+                                amount=amount,
+                                price_usd=usd_price,
+                                description=f"Invite reward for {claimed.invitee_id}",
+                                entry_type=LedgerEntryType.INVITE,
+                                transaction_type=TransactionType.INVITE,
+                                session=uow.session,
+                            )
+                            credit = await self._balances.credit(
+                                user_id=claimed.inviter_id,
+                                amount=amount,
+                                entry_type=LedgerEntryType.INVITE,
+                                transaction_type=TransactionType.INVITE,
+                                price_usd=usd_price,
+                                description=f"Invite reward for {claimed.invitee_id}",
+                                session=uow.session,
+                            )
+                        except Exception:
+                            await self._invites.release_payout(
+                                claimed.guild_id, claimed.invitee_id, session=uow.session
+                            )
+                            raise
+                        self._logger.info(
+                            "invite_paid",
+                            inviterId=claimed.inviter_id,
+                            inviteeId=claimed.invitee_id,
+                            amountLamports=amount.lamports,
+                            houseLedgerId=debit.entry_id,
+                            playerLedgerId=credit.ledger_entry.entry_id,
+                        )
+                        return claimed
+                    break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
                     )
-                    credit = await self._balances.credit(
-                        user_id=claimed.inviter_id,
-                        amount=amount,
-                        entry_type=LedgerEntryType.INVITE,
-                        transaction_type=TransactionType.INVITE,
-                        price_usd=usd_price,
-                        description=f"Invite reward for {claimed.invitee_id}",
-                        session=uow.session,
-                    )
-                except Exception:
-                    await self._invites.release_payout(
-                        claimed.guild_id, claimed.invitee_id, session=uow.session
-                    )
-                    raise
-                self._logger.info(
-                    "invite_paid",
-                    inviterId=claimed.inviter_id,
-                    inviteeId=claimed.invitee_id,
-                    amountLamports=amount.lamports,
-                    houseLedgerId=debit.entry_id,
-                    playerLedgerId=credit.ledger_entry.entry_id,
-                )
-                return claimed
+                    await asyncio.sleep(0.05 * (attempt + 1))
         except InsufficientHouseReserveError:
             self._logger.warning(
                 "invite_payout_unfunded",

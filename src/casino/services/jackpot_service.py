@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+
 from datetime import timedelta
 from decimal import Decimal
 
 from casino.config.settings import Settings
-from casino.db.unit_of_work import UnitOfWorkFactory
+from casino.db.unit_of_work import UnitOfWorkFactory, is_transient_transaction_error
 from casino.domain.enums import GameType, JackpotStatus, LedgerEntryType, TransactionType
 from casino.domain.jackpot import (
     JACKPOT_REVEAL_SECONDS,
@@ -123,39 +125,51 @@ class JackpotService:
             raise JackpotError("Join with more than zero.")
         now = self._clock.now()
         with LogContext.bind(userId=player_id, jackpotId=jackpot_id):
-            async with self._uow.begin() as uow:
-                current = await self._jackpots.find_by_id(jackpot_id, session=uow.session)
-                if current is None:
-                    raise NotFoundError("That jackpot was not found.")
-                if not current.is_open():
-                    raise JackpotError("This jackpot is not accepting joins.")
-                if current.has_joined(player_id):
-                    raise JackpotError("You already joined this jackpot.")
-                require_join_amount(current.opener_lamports(), bet.lamports)
-                debit = await self._balances.debit(
-                    user_id=player_id,
-                    amount=bet,
-                    entry_type=LedgerEntryType.BET,
-                    transaction_type=TransactionType.BET,
-                    price_usd=usd_price,
-                    description=f"Jackpot join {jackpot_id}",
-                    game_id=jackpot_id,
-                    session=uow.session,
-                )
-                current.ledger_ids.append(debit.ledger_entry.entry_id)
-                current.entries_lamports[player_id] = bet.lamports
-                fair = await self._users.ensure_fairness(player_id, session=uow.session)
-                if fair.fair_client_seed:
-                    current.client_seeds[player_id] = fair.fair_client_seed
-                    current.client_seed = combined_client_seed(
-                        current.client_seeds, list(current.entries_lamports)
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        current = await self._jackpots.find_by_id(jackpot_id, session=uow.session)
+                        if current is None:
+                            raise NotFoundError("That jackpot was not found.")
+                        if not current.is_open():
+                            raise JackpotError("This jackpot is not accepting joins.")
+                        if current.has_joined(player_id):
+                            raise JackpotError("You already joined this jackpot.")
+                        require_join_amount(current.opener_lamports(), bet.lamports)
+                        debit = await self._balances.debit(
+                            user_id=player_id,
+                            amount=bet,
+                            entry_type=LedgerEntryType.BET,
+                            transaction_type=TransactionType.BET,
+                            price_usd=usd_price,
+                            description=f"Jackpot join {jackpot_id}",
+                            game_id=jackpot_id,
+                            session=uow.session,
+                        )
+                        current.ledger_ids.append(debit.ledger_entry.entry_id)
+                        current.entries_lamports[player_id] = bet.lamports
+                        fair = await self._users.ensure_fairness(player_id, session=uow.session)
+                        if fair.fair_client_seed:
+                            current.client_seeds[player_id] = fair.fair_client_seed
+                            current.client_seed = combined_client_seed(
+                                current.client_seeds, list(current.entries_lamports)
+                            )
+                        if current.opener_id is None:
+                            current.opener_id = player_id
+                            current.expires_at = now + timedelta(seconds=JACKPOT_SECONDS)
+                        replaced = await self._jackpots.replace(current, session=uow.session)
+                        if not replaced:
+                            raise JackpotError("That jackpot changed. Try again.")
+                    break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
                     )
-                if current.opener_id is None:
-                    current.opener_id = player_id
-                    current.expires_at = now + timedelta(seconds=JACKPOT_SECONDS)
-                replaced = await self._jackpots.replace(current, session=uow.session)
-                if not replaced:
-                    raise JackpotError("That jackpot changed. Try again.")
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info(
                 "jackpot_joined",
                 amountLamports=bet.lamports,
@@ -212,63 +226,75 @@ class JackpotService:
         quote = await self._prices.get_quote(allow_stale=True)
         usd_price = quote.sol_price("USD")
         with LogContext.bind(jackpotId=jackpot_id):
-            async with self._uow.begin() as uow:
-                current = await self._jackpots.find_by_id(jackpot_id, session=uow.session)
-                if current is None:
-                    raise NotFoundError("That jackpot was not found.")
-                if current.status in {
-                    JackpotStatus.SHOWING,
-                    JackpotStatus.COMPLETED,
-                    JackpotStatus.REFUNDED,
-                }:
-                    return current
-                if len(current.entries_lamports) < 2:
-                    await self._refund_all(current, usd_price, session=uow.session)
-                    current.status = JackpotStatus.SHOWING
-                    current.reveal_until = now + timedelta(seconds=JACKPOT_REVEAL_SECONDS)
-                else:
-                    if not current.server_seed:
-                        raise JackpotError("This jackpot is missing its server seed.")
-                    drawn = self._rng.resolve_jackpot(
-                        current.server_seed,
-                        current.client_seed,
-                        current.nonce,
-                        current.entries_lamports,
+            for attempt in range(5):
+                try:
+                    async with self._uow.begin() as uow:
+                        current = await self._jackpots.find_by_id(jackpot_id, session=uow.session)
+                        if current is None:
+                            raise NotFoundError("That jackpot was not found.")
+                        if current.status in {
+                            JackpotStatus.SHOWING,
+                            JackpotStatus.COMPLETED,
+                            JackpotStatus.REFUNDED,
+                        }:
+                            return current
+                        if len(current.entries_lamports) < 2:
+                            await self._refund_all(current, usd_price, session=uow.session)
+                            current.status = JackpotStatus.SHOWING
+                            current.reveal_until = now + timedelta(seconds=JACKPOT_REVEAL_SECONDS)
+                        else:
+                            if not current.server_seed:
+                                raise JackpotError("This jackpot is missing its server seed.")
+                            drawn = self._rng.resolve_jackpot(
+                                current.server_seed,
+                                current.client_seed,
+                                current.nonce,
+                                current.entries_lamports,
+                            )
+                            pot = SolAmount.from_lamports(current.pot_lamports())
+                            split = self._math.split_pot(pot)
+                            current.ticket = drawn.ticket
+                            current.fair_digest = drawn.digest
+                            current.winner_id = drawn.winner_id
+                            current.house_fee_lamports = split.house_fee.lamports
+                            current.winner_payout_lamports = split.winner_payout.lamports
+                            win = await self._balances.credit(
+                                user_id=drawn.winner_id,
+                                amount=split.winner_payout,
+                                entry_type=LedgerEntryType.WIN,
+                                transaction_type=TransactionType.WIN,
+                                price_usd=usd_price,
+                                description=f"Jackpot win {jackpot_id}",
+                                game_id=jackpot_id,
+                                won=split.winner_payout,
+                                session=uow.session,
+                            )
+                            current.ledger_ids.append(win.ledger_entry.entry_id)
+                            if not split.house_fee.is_zero():
+                                fee = await self._balances.credit_house_fee(
+                                    amount=split.house_fee,
+                                    price_usd=usd_price,
+                                    game_id=jackpot_id,
+                                    session=uow.session,
+                                )
+                                current.ledger_ids.append(fee.entry_id)
+                            await self._apply_stats(current, split.house_fee, usd_price, now, session=uow.session)
+                            current.status = JackpotStatus.SHOWING
+                            current.reveal_until = now + timedelta(seconds=JACKPOT_REVEAL_SECONDS)
+                        current.resolved_at = now
+                        replaced = await self._jackpots.replace(current, session=uow.session)
+                        if not replaced:
+                            raise JackpotError("The jackpot could not be settled.")
+                    break
+                except Exception as exc:
+                    if not is_transient_transaction_error(exc) or attempt == 4:
+                        raise
+                    self._logger.warning(
+                        "transaction_retry",
+                        attempt=attempt + 1,
+                        error=str(exc),
                     )
-                    pot = SolAmount.from_lamports(current.pot_lamports())
-                    split = self._math.split_pot(pot)
-                    current.ticket = drawn.ticket
-                    current.fair_digest = drawn.digest
-                    current.winner_id = drawn.winner_id
-                    current.house_fee_lamports = split.house_fee.lamports
-                    current.winner_payout_lamports = split.winner_payout.lamports
-                    win = await self._balances.credit(
-                        user_id=drawn.winner_id,
-                        amount=split.winner_payout,
-                        entry_type=LedgerEntryType.WIN,
-                        transaction_type=TransactionType.WIN,
-                        price_usd=usd_price,
-                        description=f"Jackpot win {jackpot_id}",
-                        game_id=jackpot_id,
-                        won=split.winner_payout,
-                        session=uow.session,
-                    )
-                    current.ledger_ids.append(win.ledger_entry.entry_id)
-                    if not split.house_fee.is_zero():
-                        fee = await self._balances.credit_house_fee(
-                            amount=split.house_fee,
-                            price_usd=usd_price,
-                            game_id=jackpot_id,
-                            session=uow.session,
-                        )
-                        current.ledger_ids.append(fee.entry_id)
-                    await self._apply_stats(current, split.house_fee, usd_price, now, session=uow.session)
-                    current.status = JackpotStatus.SHOWING
-                    current.reveal_until = now + timedelta(seconds=JACKPOT_REVEAL_SECONDS)
-                current.resolved_at = now
-                replaced = await self._jackpots.replace(current, session=uow.session)
-                if not replaced:
-                    raise JackpotError("The jackpot could not be settled.")
+                    await asyncio.sleep(0.05 * (attempt + 1))
             self._logger.info(
                 "jackpot_settled",
                 status=current.status.value,

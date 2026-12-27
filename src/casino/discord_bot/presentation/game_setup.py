@@ -397,30 +397,33 @@ async def _start_blackjack(
         await interaction.response.defer()
     game_id: str | None = None
     posted = False
+    logger = get_logger("casino.discord.blackjack")
     with LogContext.bind(userId=user_id):
         try:
-            game = await container.games.create_game(
-                player1_id=user_id,
-                fiat_amount=fiat,
-                side=CoinSide.HEADS,
-                game_type=GameType.BLACKJACK,
-                guild_id=str(interaction.guild_id) if interaction.guild_id else None,
-            )
-            game_id = game.game_id
             from casino.discord_bot.bot import CasinoBot
 
             bot = interaction.client
             if not isinstance(bot, CasinoBot):
                 raise RuntimeError("Casino bot is not ready.")
-            refreshed = await bot.tables.provision_blackjack_interaction(game, interaction)
-            posted = True
-            await bot.tables.send_fairness_lock(interaction, refreshed)
-            if refreshed.status is GameStatus.COMPLETED:
-                await bot.tables.on_resolved(refreshed, interaction=interaction)
+            async with bot.tables.blackjack_user_lock(user_id):
+                game = await container.games.create_game(
+                    player1_id=user_id,
+                    fiat_amount=fiat,
+                    side=CoinSide.HEADS,
+                    game_type=GameType.BLACKJACK,
+                    guild_id=str(interaction.guild_id) if interaction.guild_id else None,
+                )
+                game_id = game.game_id
+                refreshed = await bot.tables.provision_blackjack_interaction(game, interaction)
+                posted = True
+                await bot.tables.send_fairness_lock(interaction, refreshed)
+                if refreshed.status is GameStatus.COMPLETED:
+                    await bot.tables.on_resolved(refreshed, interaction=interaction)
         except Exception as exc:
+            logger.exception("blackjack_start_failed", gameId=game_id, posted=posted)
             if not posted:
                 await refund_failed_table(container, game_id)
-            await interaction.followup.send(**errors.panel_for(exc).send_kwargs(ephemeral=True))
+                await interaction.followup.send(**errors.panel_for(exc).send_kwargs(ephemeral=True))
 
 
 async def start_limbo(
@@ -437,31 +440,34 @@ async def start_limbo(
         await interaction.response.defer()
     game_id: str | None = None
     posted = False
+    logger = get_logger("casino.discord.limbo")
     with LogContext.bind(userId=user_id):
         try:
-            game = await container.games.create_game(
-                player1_id=user_id,
-                fiat_amount=fiat,
-                side=CoinSide.HEADS,
-                game_type=GameType.LIMBO,
-                guild_id=str(interaction.guild_id) if interaction.guild_id else None,
-                limbo_target=multiplier,
-            )
-            game_id = game.game_id
             from casino.discord_bot.bot import CasinoBot
 
             bot = interaction.client
             if not isinstance(bot, CasinoBot):
                 raise RuntimeError("Casino bot is not ready.")
-            refreshed = await bot.tables.provision_limbo_interaction(game, interaction)
-            posted = True
-            await bot.tables.send_fairness_lock(interaction, refreshed)
-            if refreshed.status is GameStatus.COMPLETED:
-                await bot.tables.on_resolved(refreshed, interaction=interaction)
+            async with bot.tables.limbo_user_lock(user_id):
+                game = await container.games.create_game(
+                    player1_id=user_id,
+                    fiat_amount=fiat,
+                    side=CoinSide.HEADS,
+                    game_type=GameType.LIMBO,
+                    guild_id=str(interaction.guild_id) if interaction.guild_id else None,
+                    limbo_target=multiplier,
+                )
+                game_id = game.game_id
+                refreshed = await bot.tables.provision_limbo_interaction(game, interaction)
+                posted = True
+                await bot.tables.send_fairness_lock(interaction, refreshed)
+                if refreshed.status is GameStatus.COMPLETED:
+                    await bot.tables.on_resolved(refreshed, interaction=interaction)
         except Exception as exc:
+            logger.exception("limbo_start_failed", gameId=game_id, posted=posted)
             if not posted:
                 await refund_failed_table(container, game_id)
-            await interaction.followup.send(**errors.panel_for(exc).send_kwargs(ephemeral=True))
+                await interaction.followup.send(**errors.panel_for(exc).send_kwargs(ephemeral=True))
 
 
 async def start_mines(

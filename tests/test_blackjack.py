@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from decimal import Decimal
 
 import pytest
@@ -288,6 +289,37 @@ async def test_non_owner_cannot_act() -> None:
     )
     with pytest.raises(GameError, match="Only the player"):
         await harness.service.blackjack_action(game.game_id, "2", BlackjackAction.HIT)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_blackjack_hands_from_multiple_players() -> None:
+    harness = _harness([T, SIX, NINE, FIVE, T, T])
+    harness.seed_user("2", "10")
+    first, second = await asyncio.gather(
+        harness.service.create_game(
+            player1_id="1",
+            fiat_amount=Decimal("5"),
+            side=CoinSide.HEADS,
+            game_type=GameType.BLACKJACK,
+        ),
+        harness.service.create_game(
+            player1_id="2",
+            fiat_amount=Decimal("5"),
+            side=CoinSide.HEADS,
+            game_type=GameType.BLACKJACK,
+        ),
+    )
+    assert first.game_id != second.game_id
+    resolved_first, resolved_second = await asyncio.gather(
+        harness.service.blackjack_action(first.game_id, "1", BlackjackAction.STAND),
+        harness.service.blackjack_action(second.game_id, "2", BlackjackAction.STAND),
+    )
+    assert resolved_first.status is GameStatus.COMPLETED
+    assert resolved_second.status is GameStatus.COMPLETED
+    assert resolved_first.creator_id == "1"
+    assert resolved_second.creator_id == "2"
+    assert harness.users_repo.users["1"].sol_balance_lamports != 10_000_000_000
+    assert harness.users_repo.users["2"].sol_balance_lamports != 10_000_000_000
 
 
 @pytest.mark.asyncio

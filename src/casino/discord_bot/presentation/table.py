@@ -44,6 +44,8 @@ class GameTablePresenter:
         self._namer = GameChannelNamer()
         self._logger = get_logger("casino.discord.table")
         self._dice_locks: dict[str, asyncio.Lock] = {}
+        self._limbo_redealt: set[str] = set()
+        self._blackjack_redealt: set[str] = set()
 
     async def _refund_unposted(self, game_id: str, reason: str) -> None:
         try:
@@ -117,8 +119,7 @@ class GameTablePresenter:
         if game.guild_id:
             await self._container.games.attach_guild(game.game_id, game.guild_id)
         panel = await self._embeds.blackjack_panel(game)
-        await interaction.edit_original_response(**panel.edit_kwargs())
-        panel.stop()
+        await self._edit_original_with_retry(interaction, panel)
         message = await interaction.original_response()
         channel_id = str(interaction.channel_id or message.channel.id)
         await self._container.games.attach_listing(game.game_id, channel_id, str(message.id))
@@ -130,8 +131,7 @@ class GameTablePresenter:
         if game.guild_id:
             await self._container.games.attach_guild(game.game_id, game.guild_id)
         panel = await self._embeds.limbo_panel(game, crash_value=LIMBO_START, reveal=False)
-        await interaction.edit_original_response(**panel.edit_kwargs())
-        panel.stop()
+        await self._edit_original_with_retry(interaction, panel)
         message = await interaction.original_response()
         channel_id = str(interaction.channel_id or message.channel.id)
         await self._container.games.attach_listing(game.game_id, channel_id, str(message.id))
@@ -345,13 +345,19 @@ class GameTablePresenter:
     ) -> GameRecord:
         async with self._dice_lock(game_id):
             game = await self._container.games.blackjack_action(game_id, player_id, action)
-            if game.status is GameStatus.COMPLETED:
-                await self._animate_blackjack_dealer(game, interaction=interaction)
-                await self.on_resolved(game, interaction=interaction)
-            else:
-                await self._edit_listing(
-                    game, await self._embeds.blackjack_panel(game), interaction=interaction
-                )
+            try:
+                if game.status is GameStatus.COMPLETED:
+                    try:
+                        await self._animate_blackjack_dealer(game, interaction=interaction)
+                    except Exception:
+                        self._logger.exception("blackjack_animation_failed", gameId=game.game_id)
+                    await self.on_resolved(game, interaction=interaction)
+                else:
+                    await self._edit_listing(
+                        game, await self._embeds.blackjack_panel(game), interaction=interaction
+                    )
+            except Exception:
+                self._logger.exception("blackjack_present_failed", gameId=game.game_id)
             return game
 
     async def handle_mines_reveal(
@@ -525,52 +531,62 @@ class GameTablePresenter:
     ) -> GameRecord:
         from casino.domain.enums import CoinSide, GameType
 
-        source = await self._container.games.get(source_game_id)
-        if not source.is_blackjack() or source.status is not GameStatus.COMPLETED:
-            raise GameError("Start a new hand from a finished blackjack table.")
-        if player_id != source.creator_id:
-            raise GameError("Only the player can deal a new hand.")
-        modal = getattr(interaction, "type", None) is discord.InteractionType.modal_submit
-        table_message = getattr(interaction, "message", None) if interaction is not None else None
-        if interaction is not None and not interaction.response.is_done():
-            await interaction.response.defer(ephemeral=bool(modal))
-        amount = source.bet_amount_fiat if fiat_amount is None else fiat_amount
-        game = await self._container.games.create_game(
-            player1_id=player_id,
-            fiat_amount=amount,
-            side=CoinSide.HEADS,
-            game_type=GameType.BLACKJACK,
-            guild_id=source.guild_id,
-        )
-        posted = False
-        try:
-            if source.guild_id:
-                await self._container.games.attach_guild(game.game_id, source.guild_id)
-            panel = await self._embeds.blackjack_panel(game)
-            posted = await self._edit_redeal_table(
-                source, panel, interaction=interaction, table_message=table_message
+        async with self.blackjack_user_lock(player_id):
+            source = await self._container.games.get(source_game_id)
+            if not source.is_blackjack() or source.status is not GameStatus.COMPLETED:
+                raise GameError("Start a new hand from a finished blackjack table.")
+            if player_id != source.creator_id:
+                raise GameError("Only the player can deal a new hand.")
+            if source_game_id in self._blackjack_redealt:
+                raise GameError("That hand already started a new bet.")
+            modal = getattr(interaction, "type", None) is discord.InteractionType.modal_submit
+            table_message = getattr(interaction, "message", None) if interaction is not None else None
+            if interaction is not None and not interaction.response.is_done():
+                await interaction.response.defer(ephemeral=bool(modal))
+            amount = source.bet_amount_fiat if fiat_amount is None else fiat_amount
+            game = await self._container.games.create_game(
+                player1_id=player_id,
+                fiat_amount=amount,
+                side=CoinSide.HEADS,
+                game_type=GameType.BLACKJACK,
+                guild_id=source.guild_id,
             )
-            if not posted:
-                await self._refund_unposted(game.game_id, "Blackjack table update failed")
-                raise GameError("Could not update the blackjack table. Your bet was returned.")
-            channel_id = source.channel_id
-            message_id = source.message_id
-            if table_message is not None:
-                channel_id = str(table_message.channel.id)
-                message_id = str(table_message.id)
-            if channel_id and message_id:
-                await self._container.games.attach_listing(game.game_id, channel_id, message_id)
-            if game.status is GameStatus.COMPLETED:
-                await self.on_resolved(game, interaction=interaction)
-            if interaction is not None:
-                await self.send_fairness_lock(interaction, game)
-            return game
-        except GameError:
-            raise
-        except Exception:
-            if not posted:
-                await self._refund_unposted(game.game_id, "Blackjack redeal failed")
-            raise
+            self._blackjack_redealt.add(source_game_id)
+            posted = False
+            try:
+                if source.guild_id:
+                    await self._container.games.attach_guild(game.game_id, source.guild_id)
+                panel = await self._embeds.blackjack_panel(game)
+                posted = await self._edit_redeal_table(
+                    source, panel, interaction=interaction, table_message=table_message
+                )
+                if not posted:
+                    self._blackjack_redealt.discard(source_game_id)
+                    await self._refund_unposted(game.game_id, "Blackjack table update failed")
+                    raise GameError("Could not update the blackjack table. Your bet was returned.")
+                channel_id = source.channel_id
+                message_id = source.message_id
+                if table_message is not None:
+                    channel_id = str(table_message.channel.id)
+                    message_id = str(table_message.id)
+                if channel_id and message_id:
+                    await self._container.games.attach_listing(game.game_id, channel_id, message_id)
+                    game.channel_id = channel_id
+                    game.message_id = message_id
+                if game.status is GameStatus.COMPLETED:
+                    await self.on_resolved(game, interaction=interaction)
+                if interaction is not None:
+                    await self.send_fairness_lock(interaction, game)
+                return game
+            except GameError:
+                raise
+            except Exception:
+                if not posted:
+                    self._blackjack_redealt.discard(source_game_id)
+                    await self._refund_unposted(game.game_id, "Blackjack redeal failed")
+                    raise
+                self._logger.exception("blackjack_redeal_present_failed", gameId=game.game_id)
+                return game
 
     async def handle_limbo_redeal(
         self,
@@ -583,56 +599,64 @@ class GameTablePresenter:
     ) -> GameRecord:
         from casino.domain.enums import CoinSide, GameType
 
-        source = await self._container.games.get(source_game_id)
-        if not source.is_limbo() or source.status is not GameStatus.COMPLETED:
-            raise GameError("Start a new round from a finished limbo game.")
-        if player_id != source.creator_id:
-            raise GameError("Only the player can start a new round.")
-        modal = getattr(interaction, "type", None) is discord.InteractionType.modal_submit
-        table_message = getattr(interaction, "message", None) if interaction is not None else None
-        if interaction is not None and not interaction.response.is_done():
-            await interaction.response.defer(ephemeral=bool(modal))
-        amount = source.bet_amount_fiat if fiat_amount is None else fiat_amount
-        target = source.limbo_target if limbo_target is None else limbo_target
-        game = await self._container.games.create_game(
-            player1_id=player_id,
-            fiat_amount=amount,
-            side=CoinSide.HEADS,
-            game_type=GameType.LIMBO,
-            guild_id=source.guild_id,
-            limbo_target=target,
-        )
-        posted = False
-        try:
-            if source.guild_id:
-                await self._container.games.attach_guild(game.game_id, source.guild_id)
-            panel = await self._embeds.limbo_panel(game, crash_value=LIMBO_START, reveal=False)
-            posted = await self._edit_redeal_table(
-                source, panel, interaction=interaction, table_message=table_message
+        async with self._dice_lock(f"limbo:{player_id}"):
+            source = await self._container.games.get(source_game_id)
+            if not source.is_limbo() or source.status is not GameStatus.COMPLETED:
+                raise GameError("Start a new round from a finished limbo game.")
+            if player_id != source.creator_id:
+                raise GameError("Only the player can start a new round.")
+            if source_game_id in self._limbo_redealt:
+                raise GameError("That round already started a new bet.")
+            modal = getattr(interaction, "type", None) is discord.InteractionType.modal_submit
+            table_message = getattr(interaction, "message", None) if interaction is not None else None
+            if interaction is not None and not interaction.response.is_done():
+                await interaction.response.defer(ephemeral=bool(modal))
+            amount = source.bet_amount_fiat if fiat_amount is None else fiat_amount
+            target = source.limbo_target if limbo_target is None else limbo_target
+            game = await self._container.games.create_game(
+                player1_id=player_id,
+                fiat_amount=amount,
+                side=CoinSide.HEADS,
+                game_type=GameType.LIMBO,
+                guild_id=source.guild_id,
+                limbo_target=target,
             )
-            if not posted:
-                await self._refund_unposted(game.game_id, "Limbo table update failed")
-                raise GameError("Could not update the limbo table. Your bet was returned.")
-            channel_id = source.channel_id
-            message_id = source.message_id
-            if table_message is not None:
-                channel_id = str(table_message.channel.id)
-                message_id = str(table_message.id)
-            if channel_id and message_id:
-                await self._container.games.attach_listing(game.game_id, channel_id, message_id)
-                game.channel_id = channel_id
-                game.message_id = message_id
-            if game.status is GameStatus.COMPLETED:
-                await self.on_resolved(game, interaction=interaction)
-            if interaction is not None:
-                await self.send_fairness_lock(interaction, game)
-            return game
-        except GameError:
-            raise
-        except Exception:
-            if not posted:
-                await self._refund_unposted(game.game_id, "Limbo redeal failed")
-            raise
+            self._limbo_redealt.add(source_game_id)
+            posted = False
+            try:
+                if source.guild_id:
+                    await self._container.games.attach_guild(game.game_id, source.guild_id)
+                panel = await self._embeds.limbo_panel(game, crash_value=LIMBO_START, reveal=False)
+                posted = await self._edit_redeal_table(
+                    source, panel, interaction=interaction, table_message=table_message
+                )
+                if not posted:
+                    self._limbo_redealt.discard(source_game_id)
+                    await self._refund_unposted(game.game_id, "Limbo table update failed")
+                    raise GameError("Could not update the limbo table. Your bet was returned.")
+                channel_id = source.channel_id
+                message_id = source.message_id
+                if table_message is not None:
+                    channel_id = str(table_message.channel.id)
+                    message_id = str(table_message.id)
+                if channel_id and message_id:
+                    await self._container.games.attach_listing(game.game_id, channel_id, message_id)
+                    game.channel_id = channel_id
+                    game.message_id = message_id
+                if game.status is GameStatus.COMPLETED:
+                    await self.on_resolved(game, interaction=interaction)
+                if interaction is not None:
+                    await self.send_fairness_lock(interaction, game)
+                return game
+            except GameError:
+                raise
+            except Exception:
+                if not posted:
+                    self._limbo_redealt.discard(source_game_id)
+                    await self._refund_unposted(game.game_id, "Limbo redeal failed")
+                    raise
+                self._logger.exception("limbo_redeal_present_failed", gameId=game.game_id)
+                return game
 
     async def handle_mines_redeal(
         self,
@@ -1037,7 +1061,7 @@ class GameTablePresenter:
                 dealer_cards=cards[:count],
                 show_result=False,
             )
-            await self._edit_listing(game, panel, interaction=interaction)
+            await self._edit_listing(game, panel, interaction=interaction, retry=True)
             await asyncio.sleep(1)
 
     async def _animate_limbo_crash(
@@ -1075,6 +1099,25 @@ class GameTablePresenter:
         if not await self._edit_limbo_frame(game, panel, interaction=interaction, retry=True):
             await self._edit_listing(game, panel, interaction=interaction)
 
+    async def _reveal_limbo_result(
+        self,
+        game: GameRecord,
+        *,
+        interaction: discord.Interaction | None = None,
+    ) -> None:
+        try:
+            settled = await self._embeds.user_balance_line(game)
+            panel = self._embeds.limbo_table(
+                game,
+                crash_value=game.limbo_result or LIMBO_START,
+                reveal=True,
+                balance_text=settled,
+            )
+            if not await self._edit_limbo_frame(game, panel, interaction=interaction, retry=True):
+                await self._edit_listing(game, panel, interaction=interaction)
+        except Exception:
+            self._logger.exception("limbo_reveal_failed", gameId=game.game_id)
+
     async def _animate_target_draw(self, game: GameRecord) -> None:
         target = game.target_number
         if target is None:
@@ -1096,18 +1139,37 @@ class GameTablePresenter:
         interaction: discord.Interaction | None = None,
     ) -> None:
         if game.is_blackjack():
-            await self._edit_listing(
-                game, await self._embeds.blackjack_panel(game), interaction=interaction
-            )
-            await self._post_outcomes(game)
+            try:
+                await self._edit_listing(
+                    game,
+                    await self._embeds.blackjack_panel(game),
+                    interaction=interaction,
+                    retry=True,
+                )
+            except Exception:
+                self._logger.exception("blackjack_result_failed", gameId=game.game_id)
+            try:
+                await self._post_outcomes(game)
+            except Exception:
+                self._logger.exception("blackjack_outcomes_failed", gameId=game.game_id)
             await self._refresh_provably_fair(game)
             if self._admin_alerts is not None:
-                await self._admin_alerts.on_game_resolved(game)
+                try:
+                    await self._admin_alerts.on_game_resolved(game)
+                except Exception:
+                    self._logger.exception("blackjack_admin_alert_failed", gameId=game.game_id)
             return
         if game.is_limbo():
             async with self._dice_lock(game.game_id):
-                await self._animate_limbo_crash(game, interaction=interaction)
-            await self._post_outcomes(game)
+                try:
+                    await self._animate_limbo_crash(game, interaction=interaction)
+                except Exception:
+                    self._logger.exception("limbo_animation_failed", gameId=game.game_id)
+                    await self._reveal_limbo_result(game, interaction=interaction)
+            try:
+                await self._post_outcomes(game)
+            except Exception:
+                self._logger.exception("limbo_outcomes_failed", gameId=game.game_id)
             await self._refresh_provably_fair(game)
             if self._admin_alerts is not None:
                 await self._admin_alerts.on_game_resolved(game)
@@ -1211,6 +1273,12 @@ class GameTablePresenter:
         await self._refresh_provably_fair(game)
         if self._admin_alerts is not None:
             await self._admin_alerts.on_game_resolved(game)
+
+    def limbo_user_lock(self, player_id: str) -> asyncio.Lock:
+        return self._dice_lock(f"limbo:{player_id}")
+
+    def blackjack_user_lock(self, player_id: str) -> asyncio.Lock:
+        return self._dice_lock(f"blackjack:{player_id}")
 
     def _dice_lock(self, key: str) -> asyncio.Lock:
         lock = self._dice_locks.get(key)
@@ -1361,25 +1429,26 @@ class GameTablePresenter:
         guild_id: str,
         latest: GameRecord | None = None,
     ) -> discord.Message | None:
-        config = await self._container.guild_configs.get(guild_id)
-        if not config.provably_fair_channel_id:
-            return None
-        if latest is None:
-            completed = await self._container.games.list_completed(guild_id, limit=1)
-            latest = completed[0] if completed else None
-        panel = self._embeds.provably_fair_hub(latest)
-        existing = await self._fetch_message(config.provably_fair_channel_id, config.provably_fair_message_id)
-        if existing is not None:
-            try:
-                await existing.edit(**panel.edit_kwargs())
-                panel.stop()
-                return existing
-            except discord.HTTPException:
-                self._logger.exception("provably_fair_edit_failed", guildId=guild_id)
-        posted = await self._send_to(config.provably_fair_channel_id, panel)
-        if posted is not None:
-            await self._container.guild_configs.set_pf_message(guild_id, str(posted.id))
-        return posted
+        async with self._dice_lock(f"pf:{guild_id}"):
+            config = await self._container.guild_configs.get(guild_id)
+            if not config.provably_fair_channel_id:
+                return None
+            if latest is None:
+                completed = await self._container.games.list_completed(guild_id, limit=1)
+                latest = completed[0] if completed else None
+            panel = self._embeds.provably_fair_hub(latest)
+            existing = await self._fetch_message(config.provably_fair_channel_id, config.provably_fair_message_id)
+            if existing is not None:
+                try:
+                    await existing.edit(**panel.edit_kwargs())
+                    panel.stop()
+                    return existing
+                except discord.HTTPException:
+                    self._logger.exception("provably_fair_edit_failed", guildId=guild_id)
+            posted = await self._send_to(config.provably_fair_channel_id, panel)
+            if posted is not None:
+                await self._container.guild_configs.set_pf_message(guild_id, str(posted.id))
+            return posted
 
     async def _create_private_channel(
         self,
@@ -1645,17 +1714,23 @@ class GameTablePresenter:
         table_message: discord.Message | None,
     ) -> bool:
         if table_message is not None:
-            try:
-                await table_message.edit(**panel.edit_kwargs())
-                panel.stop()
-                return True
-            except discord.HTTPException as exc:
-                self._logger.info(
-                    "redeal_message_edit_failed",
-                    code=exc.code,
-                    status=exc.status,
-                )
-        return await self._edit_listing(source, panel, interaction=interaction)
+            for attempt in range(3):
+                try:
+                    await table_message.edit(**panel.edit_kwargs())
+                    panel.stop()
+                    return True
+                except discord.HTTPException as exc:
+                    retry_after = getattr(exc, "retry_after", None)
+                    if attempt + 1 < 3 and (exc.status == 429 or retry_after):
+                        await asyncio.sleep(float(retry_after or 0.4))
+                        continue
+                    self._logger.info(
+                        "redeal_message_edit_failed",
+                        code=exc.code,
+                        status=exc.status,
+                    )
+                    break
+        return await self._edit_listing(source, panel, interaction=interaction, retry=True)
 
     async def _edit_listing(
         self,
@@ -1663,10 +1738,11 @@ class GameTablePresenter:
         panel: CasinoPanel,
         *,
         interaction: discord.Interaction | None = None,
+        retry: bool = False,
     ) -> bool:
         if await self._edit_from_interaction(interaction, panel):
             return True
-        edited = await self._edit_ref(game.channel_id, game.message_id, panel)
+        edited = await self._edit_ref(game.channel_id, game.message_id, panel, retry=retry)
         if not edited:
             panel.stop()
         return edited
@@ -1679,20 +1755,34 @@ class GameTablePresenter:
         if interaction is None:
             return False
         kwargs = panel.edit_kwargs()
-        try:
-            if interaction.response.is_done():
-                await interaction.edit_original_response(**kwargs)
-            else:
-                await interaction.response.edit_message(**kwargs)
-            panel.stop()
-            return True
-        except discord.HTTPException as exc:
+        last_error: discord.HTTPException | None = None
+        for attempt in range(3):
+            try:
+                if interaction.response.is_done():
+                    await interaction.edit_original_response(**kwargs)
+                else:
+                    await interaction.response.edit_message(**kwargs)
+                panel.stop()
+                return True
+            except discord.HTTPException as exc:
+                last_error = exc
+                retry_after = getattr(exc, "retry_after", None)
+                if attempt + 1 < 3 and (exc.status == 429 or retry_after):
+                    await asyncio.sleep(float(retry_after or 0.4))
+                    continue
+                self._logger.info(
+                    "interaction_webhook_edit_failed",
+                    code=exc.code,
+                    status=exc.status,
+                )
+                return False
+        if last_error is not None:
             self._logger.info(
                 "interaction_webhook_edit_failed",
-                code=exc.code,
-                status=exc.status,
+                code=last_error.code,
+                status=last_error.status,
             )
-            return False
+        return False
 
     async def _delete_from_interaction(self, interaction: discord.Interaction | None) -> bool:
         if interaction is None:
@@ -1784,7 +1874,7 @@ class GameTablePresenter:
         retry: bool = False,
         quiet: bool = False,
     ) -> bool:
-        message = await self._fetch_message(channel_id, message_id)
+        message = await self._partial_message(channel_id, message_id)
         if message is None:
             return False
         attempts = 3 if retry else 1
@@ -1838,6 +1928,34 @@ class GameTablePresenter:
             except discord.HTTPException:
                 return None
         return channel if isinstance(channel, discord.TextChannel) else None
+
+    async def _edit_original_with_retry(self, interaction: discord.Interaction, panel: CasinoPanel) -> None:
+        last_error: discord.HTTPException | None = None
+        for attempt in range(3):
+            try:
+                await interaction.edit_original_response(**panel.edit_kwargs())
+                panel.stop()
+                return
+            except discord.HTTPException as exc:
+                last_error = exc
+                retry_after = getattr(exc, "retry_after", None)
+                if attempt == 2 or not (exc.status == 429 or retry_after):
+                    panel.stop()
+                    raise
+                await asyncio.sleep(float(retry_after or 0.4))
+        panel.stop()
+        if last_error is not None:
+            raise last_error
+
+    async def _partial_message(
+        self, channel_id: str | None, message_id: str | None
+    ) -> discord.PartialMessage | None:
+        if not channel_id or not message_id:
+            return None
+        channel = await self._messageable(channel_id)
+        if channel is None or not hasattr(channel, "get_partial_message"):
+            return None
+        return channel.get_partial_message(int(message_id))
 
     async def _fetch_message(self, channel_id: str | None, message_id: str | None) -> discord.Message | None:
         if not channel_id or not message_id:

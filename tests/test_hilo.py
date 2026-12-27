@@ -5,8 +5,10 @@ from fractions import Fraction
 
 import pytest
 
+from casino.discord_bot.presentation.embeds import EmbedFactory
 from casino.domain.enums import CoinSide, GameStatus, GameType
 from casino.domain.hilo import (
+    format_hilo_multiplier,
     hilo_chance,
     hilo_guess_wins,
     hilo_includes_tie,
@@ -15,10 +17,12 @@ from casino.domain.hilo import (
     hilo_settled_multiplier,
     hilo_step_multiplier,
 )
-from casino.domain.records import HOUSE_USER_ID
+from casino.domain.records import HOUSE_USER_ID, GameRecord
 from casino.errors import GameError
+from casino.utils.money import MathService
 from tests.conftest import FixedRandomService
 from tests.test_game_service import GameHarness
+from tests.test_profile_history import _Container, _panel_text
 
 
 def test_hilo_tie_on_one_side_and_ace_king() -> None:
@@ -129,3 +133,30 @@ async def test_hilo_king_tie_on_higher_continues() -> None:
     hopped = await harness.service.hilo_guess(game.game_id, "1", "high")
     assert hopped.status is GameStatus.ACTIVE
     assert hopped.hilo_ranks == [13, 13]
+
+
+def test_hilo_panel_shows_multiplier_and_cashout_amount() -> None:
+    factory = EmbedFactory(_Container())  # type: ignore[arg-type]
+    bet_lamports = 50_000_000
+    ranks = [7, 12]
+    guesses = ["high"]
+    game = GameRecord(
+        game_id="hl_1",
+        status=GameStatus.ACTIVE,
+        creator_id="1",
+        bet_amount_lamports=bet_lamports,
+        currency="USD",
+        bet_amount_fiat=Decimal("5"),
+        bet_amount_usd=Decimal("5"),
+        game_type=GameType.HILO,
+        hilo_ranks=ranks,
+        hilo_suits=[0, 1],
+        hilo_guesses=guesses,
+    )
+    multiplier = format_hilo_multiplier(hilo_settled_multiplier(ranks, guesses))
+    payout = hilo_payout_lamports(bet_lamports, ranks, guesses)
+    cashout = MathService(300).format_fiat_symbol(Decimal("5") * Decimal(payout) / Decimal(bet_lamports), "USD")
+    panel = factory.hilo_table(game)
+    text = _panel_text(panel)
+    assert f"**{multiplier}x ({cashout})**" in text
+    panel.stop()
