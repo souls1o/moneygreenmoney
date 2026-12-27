@@ -175,13 +175,16 @@ class AdminCog(commands.Cog):
             credited: list[str] = []
             already: list[str] = []
             waiting: list[str] = []
-            skipped: list[str] = []
+            skipped: list[tuple[str, str | None]] = []
             for invitee_id in invitee_ids:
                 if invitee_id == str(inviter.id):
                     continue
                 existing = await self._container.invites.find_join(str(interaction.guild.id), invitee_id)
                 if existing is not None and existing.is_paid() and existing.inviter_id == str(inviter.id):
                     already.append(invitee_id)
+                    continue
+                if existing is not None and existing.is_paid() and existing.inviter_id != str(inviter.id):
+                    skipped.append((invitee_id, existing.inviter_id))
                     continue
                 verified = await self._invitee_has_member_role(interaction.guild, int(invitee_id))
                 try:
@@ -192,7 +195,9 @@ class AdminCog(commands.Cog):
                         verified=verified,
                     )
                 except InviteError:
-                    skipped.append(invitee_id)
+                    latest = await self._container.invites.find_join(str(interaction.guild.id), invitee_id)
+                    credited_to = latest.inviter_id if latest is not None and latest.is_paid() else None
+                    skipped.append((invitee_id, credited_to))
                     continue
                 if join.is_paid() and (existing is None or not existing.is_paid()):
                     credited.append(invitee_id)
@@ -209,8 +214,15 @@ class AdminCog(commands.Cog):
             if waiting:
                 lines.append(f"Waiting on Member role: {self._mention_ids(waiting)}")
             if skipped:
-                lines.append(f"Skipped, already credited to someone else: {self._mention_ids(skipped)}")
-            await send_panel(interaction, self._embeds.success("Invites repaired", "\n".join(lines)))
+                lines.append("Skipped, already credited to someone else:")
+                for invitee_id, credited_to in skipped:
+                    if credited_to:
+                        lines.append(f"<@{invitee_id}> was credited to <@{credited_to}>")
+                    else:
+                        lines.append(f"<@{invitee_id}>")
+            panel = self._embeds.success("Invites repaired", "\n".join(lines))
+            panel.allowed_mentions = discord.AllowedMentions(users=True, roles=False, everyone=False)
+            await send_panel(interaction, panel)
 
     def _mention_ids(self, user_ids: list[str]) -> str:
         if not user_ids:
