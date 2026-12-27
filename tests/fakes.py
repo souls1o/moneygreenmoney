@@ -1050,6 +1050,9 @@ class MemoryWagerRaceRepository:
         race.channel_id = channel_id
         race.message_id = message_id
 
+    async def set_history_ref(self, race_id: str, message_id: str, session=None) -> None:
+        self.items[race_id].history_message_id = message_id
+
     async def list_open(self, session=None) -> list[WagerRaceRecord]:
         return [self._clone(race) for race in self.items.values() if race.status is WagerRaceStatus.OPEN]
 
@@ -1061,6 +1064,16 @@ class MemoryWagerRaceRepository:
             and (since is None or (race.settled_at is not None and race.settled_at >= since))
         ]
         return [race for race in races if race is not None]
+
+    async def list_completed_for_guild(self, guild_id: str, session=None) -> list[WagerRaceRecord]:
+        races = [
+            self._clone(race)
+            for race in self.items.values()
+            if race.guild_id == guild_id and race.status is WagerRaceStatus.COMPLETED
+        ]
+        completed = [race for race in races if race is not None]
+        completed.sort(key=lambda race: race.settled_at.timestamp() if race.settled_at else 0)
+        return completed
 
     async def list_due(self, now, session=None) -> list[WagerRaceRecord]:
         return [

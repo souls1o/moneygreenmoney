@@ -334,6 +334,8 @@ class AdminCog(commands.Cog):
             app_commands.Choice(name="Baccarat panel", value="baccarat"),
             app_commands.Choice(name="Baccarat history header", value="baccarat_history"),
             app_commands.Choice(name="Wager race panel", value="wager_race"),
+            app_commands.Choice(name="Wager race logs header", value="wager_race_history"),
+            app_commands.Choice(name="Tips log header", value="tips"),
             app_commands.Choice(name="Provably fair panel", value="provably_fair"),
             app_commands.Choice(name="Verify panel", value="verify"),
             app_commands.Choice(name="Support panel", value="support"),
@@ -388,6 +390,8 @@ class AdminCog(commands.Cog):
                 (config.target_outcomes_channel_id, self._embeds.channel_outcomes("target")),
                 (config.jackpot_history_channel_id, self._embeds.channel_outcomes("jackpot")),
                 (config.baccarat_history_channel_id, self._embeds.channel_outcomes("baccarat")),
+                (config.wager_race_history_channel_id, self._embeds.channel_wager_race_history()),
+                (config.tips_channel_id, self._embeds.channel_tips()),
                 (config.deposit_alerts_channel_id, self._embeds.channel_deposit_alerts()),
                 (config.withdrawal_alerts_channel_id, self._embeds.channel_withdrawal_alerts()),
                 (config.house_ledger_channel_id, self._embeds.channel_house_ledger()),
@@ -414,6 +418,10 @@ class AdminCog(commands.Cog):
             jobs = [(chosen or config.jackpot_history_channel_id, self._embeds.channel_outcomes("jackpot"))]
         elif kind == "baccarat_history":
             jobs = [(chosen or config.baccarat_history_channel_id, self._embeds.channel_outcomes("baccarat"))]
+        elif kind == "wager_race_history":
+            jobs = [(chosen or config.wager_race_history_channel_id, self._embeds.channel_wager_race_history())]
+        elif kind == "tips":
+            jobs = [(chosen or config.tips_channel_id, self._embeds.channel_tips())]
         elif kind == "deposits":
             jobs = [(chosen or config.deposit_alerts_channel_id, self._embeds.channel_deposit_alerts())]
         elif kind == "withdrawals":

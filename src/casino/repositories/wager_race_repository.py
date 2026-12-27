@@ -108,6 +108,18 @@ class WagerRaceRepository(MongoRepository):
             session=session,
         )
 
+    async def set_history_ref(
+        self,
+        race_id: str,
+        message_id: str,
+        session: AsyncIOMotorClientSession | None = None,
+    ) -> None:
+        await self.collection.update_one(
+            {"raceId": race_id},
+            {"$set": {"historyMessageId": message_id}},
+            session=session,
+        )
+
     async def list_open(self, session: AsyncIOMotorClientSession | None = None) -> list[WagerRaceRecord]:
         cursor = self.collection.find({"status": WagerRaceStatus.OPEN.value}, session=session)
         return [self._mapper.wager_race_from_document(document) async for document in cursor]
@@ -119,6 +131,15 @@ class WagerRaceRepository(MongoRepository):
         if since is not None:
             query["settledAt"] = {"$gte": since}
         cursor = self.collection.find(query, session=session).sort("settledAt", -1)
+        return [self._mapper.wager_race_from_document(document) async for document in cursor]
+
+    async def list_completed_for_guild(
+        self, guild_id: str, session: AsyncIOMotorClientSession | None = None
+    ) -> list[WagerRaceRecord]:
+        cursor = self.collection.find(
+            {"guildId": guild_id, "status": WagerRaceStatus.COMPLETED.value},
+            session=session,
+        ).sort("settledAt", 1)
         return [self._mapper.wager_race_from_document(document) async for document in cursor]
 
     async def list_due(

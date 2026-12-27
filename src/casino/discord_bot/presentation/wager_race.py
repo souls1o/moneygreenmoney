@@ -16,12 +16,15 @@ class WagerRacePresenter:
         self._container = container
         self._embeds = EmbedFactory(container)
         self._logger = get_logger("casino.discord.wager_race")
+        self._history_posted: set[str] = set()
 
     async def resume(self) -> None:
         for guild in self._bot.guilds:
             config = await self._container.guild_configs.get(str(guild.id))
             if config.wager_race_channel_id:
                 await self.ensure(str(guild.id))
+            if config.wager_race_history_channel_id:
+                await self._backfill_history(str(guild.id))
 
     async def ensure(self, guild_id: str, *, channel_id: str | None = None) -> discord.Message | None:
         config = await self._container.guild_configs.get(guild_id)
@@ -52,6 +55,7 @@ class WagerRacePresenter:
 
     async def on_settled(self, race: WagerRaceRecord) -> None:
         await self._edit(race)
+        await self._post_history(race)
         await self.ensure(race.guild_id, channel_id=race.channel_id)
 
     async def on_open(self, race: WagerRaceRecord) -> None:
@@ -95,6 +99,47 @@ class WagerRacePresenter:
             self._logger.exception("wager_race_edit_failed", raceId=race.race_id)
         finally:
             panel.stop()
+
+    async def _backfill_history(self, guild_id: str) -> None:
+        for race in await self._container.wager_races.list_completed_for_guild(guild_id):
+            await self._post_history(race)
+
+    async def _post_history(self, race: WagerRaceRecord) -> None:
+        if race.history_message_id or race.race_id in self._history_posted:
+            return
+        if race.status is not WagerRaceStatus.COMPLETED:
+            return
+        config = await self._container.guild_configs.get(race.guild_id)
+        history_channel_id = config.wager_race_history_channel_id
+        if not history_channel_id:
+            return
+        channel = await self._messageable(history_channel_id)
+        if channel is None:
+            self._logger.warning(
+                "wager_race_history_channel_missing",
+                guildId=race.guild_id,
+                channelId=history_channel_id,
+            )
+            return
+        panel = self._embeds.wager_race_table(race, history=True)
+        try:
+            posted = await channel.send(**panel.send_kwargs())
+            panel.stop()
+            self._history_posted.add(race.race_id)
+            await self._container.wager_races.attach_history(race.race_id, str(posted.id))
+            race.history_message_id = str(posted.id)
+        except discord.HTTPException:
+            self._logger.exception("wager_race_history_post_failed", raceId=race.race_id)
+            panel.stop()
+
+    async def _messageable(self, channel_id: str) -> discord.abc.Messageable | None:
+        fetched = self._bot.get_channel(int(channel_id))
+        if fetched is None:
+            try:
+                fetched = await self._bot.fetch_channel(int(channel_id))
+            except discord.HTTPException:
+                return None
+        return fetched if isinstance(fetched, discord.abc.Messageable) else None
 
     async def _text_channel(self, channel_id: str) -> discord.TextChannel | None:
         channel = self._bot.get_channel(int(channel_id))

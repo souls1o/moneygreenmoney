@@ -121,6 +121,8 @@ class GuildConfigSlot(StrEnum):
     BACCARAT = "baccarat"
     BACCARAT_HISTORY = "baccarat_history"
     WAGER_RACE = "wager_race"
+    WAGER_RACE_HISTORY = "wager_race_history"
+    TIPS = "tips"
 
     def is_category(self) -> bool:
         return self in {

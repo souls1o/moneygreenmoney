@@ -171,6 +171,37 @@ class TestDocumentMapper:
         assert document["memberRoleId"] == "93"
         assert document["verifyMessageId"] == "92"
 
+    def test_guild_config_maps_wager_race_and_tip_logs(self) -> None:
+        mapper = DocumentMapper()
+        config = mapper.guild_config_from_document(
+            {
+                "guildId": "1",
+                "wagerRaceChannelId": "10",
+                "wagerRaceHistoryChannelId": "11",
+                "tipsChannelId": "12",
+            }
+        )
+        assert config.wager_race_channel_id == "10"
+        assert config.wager_race_history_channel_id == "11"
+        assert config.tips_channel_id == "12"
+        document = mapper.guild_config_to_document(config)
+        assert document["wagerRaceHistoryChannelId"] == "11"
+        assert document["tipsChannelId"] == "12"
+
+    def test_wager_race_maps_history_message(self) -> None:
+        from casino.domain.enums import WagerRaceStatus
+        from casino.domain.records import WagerRaceRecord
+
+        mapper = DocumentMapper()
+        race = WagerRaceRecord(
+            race_id="wr_1",
+            guild_id="1",
+            status=WagerRaceStatus.COMPLETED,
+            history_message_id="99",
+        )
+        loaded = mapper.wager_race_from_document(mapper.wager_race_to_document(race))
+        assert loaded.history_message_id == "99"
+
     def test_rain_round_trip(self) -> None:
         from datetime import UTC, datetime
 

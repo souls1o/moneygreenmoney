@@ -644,7 +644,9 @@ class GuildConfigRecord:
     baccarat_history_channel_id: str | None = None
     baccarat_message_id: str | None = None
     wager_race_channel_id: str | None = None
+    wager_race_history_channel_id: str | None = None
     wager_race_message_id: str | None = None
+    tips_channel_id: str | None = None
     wager_race_first_usd: Decimal = Decimal("0")
     wager_race_second_usd: Decimal = Decimal("0")
     wager_race_third_usd: Decimal = Decimal("0")
@@ -715,6 +717,7 @@ class WagerRaceRecord:
     place_ids: list[str] = field(default_factory=list)
     channel_id: str | None = None
     message_id: str | None = None
+    history_message_id: str | None = None
     ledger_ids: list[str] = field(default_factory=list)
     version: int = 0
     created_at: datetime | None = None

@@ -144,7 +144,6 @@ def _help_body(embeds: EmbedFactory, category: str, *, admin: bool) -> tuple[str
                 "`/affiliate [member]` — view affiliate stats, or lock a referrer. The lock cannot be changed. "
                 "House-game bets pay a cut of expected edge. Blackjack and video poker also pay for that hand's mistakes.\n"
                 "`/invites` — your invite link, valid invites, and invite payouts.\n"
-                "`/invest` — buy or sell a share of the house book. Investor role required.\n"
                 "`/rain <amount> <duration>` — start a rain. Joiners need 10% wager and deposit after it starts, "
                 "plus the required status.\n\n"
                 "Support tickets open from the persistent support panel."

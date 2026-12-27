@@ -42,6 +42,8 @@ _SLOT_FIELDS: dict[GuildConfigSlot, str] = {
     GuildConfigSlot.BACCARAT: "baccaratChannelId",
     GuildConfigSlot.BACCARAT_HISTORY: "baccaratHistoryChannelId",
     GuildConfigSlot.WAGER_RACE: "wagerRaceChannelId",
+    GuildConfigSlot.WAGER_RACE_HISTORY: "wagerRaceHistoryChannelId",
+    GuildConfigSlot.TIPS: "tipsChannelId",
 }
 
 

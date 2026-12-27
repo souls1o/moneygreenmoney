@@ -2136,6 +2136,41 @@ class EmbedFactory:
             ),
         ).build()
 
+    def channel_wager_race_history(self) -> CasinoPanel:
+        return self.builder(
+            "Wager race logs",
+            description="Settled weekly wager races are posted here: standings, wagers, and prizes paid.",
+        ).build()
+
+    def channel_tips(self) -> CasinoPanel:
+        return self.builder(
+            "Tips",
+            description="Player-to-player tips are posted here: sender, recipient, and amount.",
+        ).build()
+
+    def tip_log(
+        self,
+        sender_id: str,
+        recipient_id: str,
+        amount: SolAmount,
+        *,
+        amount_usd: Decimal,
+    ) -> CasinoPanel:
+        math = self._container.math
+        panel = (
+            self.builder(
+                "Tip",
+                description=(
+                    f"{self._mention(sender_id)} tipped {self._mention(recipient_id)} "
+                    f"**{math.format_fiat_symbol(amount_usd, 'USD')}** "
+                    f"(`{math.format_sol(amount)} SOL`)."
+                ),
+            )
+            .build()
+        )
+        panel.allowed_mentions = discord.AllowedMentions(users=True, roles=False, everyone=False)
+        return panel
+
     def deposit_alert(
         self,
         *,
@@ -2190,7 +2225,7 @@ class EmbedFactory:
                 description=(
                     "Set the open coinflip and dice lobbies, outcome channels, private-table categories, "
                     "the rain channel and optional rain ping, the verify channel and member role, "
-                    "jackpot, baccarat, wager race, and history channels, "
+                    "jackpot, baccarat, wager race, wager race logs, tips, and history channels, "
                     "the investor role, support tickets, the provably fair panel, and admin alert channels. "
                     "Blackjack and target open in the channel where the command is used."
                 ),
@@ -2208,6 +2243,8 @@ class EmbedFactory:
             .field("Baccarat", self._channel(config.baccarat_channel_id))
             .field("Baccarat history", self._channel(config.baccarat_history_channel_id))
             .field("Wager race", self._channel(config.wager_race_channel_id))
+            .field("Wager race logs", self._channel(config.wager_race_history_channel_id))
+            .field("Tips", self._channel(config.tips_channel_id))
             .field(
                 "Race prizes",
                 (
@@ -2295,7 +2332,11 @@ class EmbedFactory:
         )
 
     def wager_race_table(
-        self, race: WagerRaceRecord, *, prize_usd: list[str] | None = None
+        self,
+        race: WagerRaceRecord,
+        *,
+        prize_usd: list[str] | None = None,
+        history: bool = False,
     ) -> CasinoPanel:
         math = self._container.math
         prizes = list(prize_usd if prize_usd is not None else race.prize_usd) + ["0"] * 5
@@ -2323,18 +2364,31 @@ class EmbedFactory:
                 f"{discord.utils.format_dt(race.ends_at, style='F')} "
                 f"({discord.utils.format_dt(race.ends_at, style='R')})"
             )
-        return (
-            self.builder(
-                "Weekly Wager Race",
-                description=(
-                    "Starts every Sunday at 10:00 GMT."
-                ),
-            )
-            .persistent()
-            .field("Standings", "\n".join(standings))
-            .field("Ends", ends or "—")
-            .build()
+        week = ""
+        if race.starts_at is not None:
+            week = discord.utils.format_dt(race.starts_at, style="D")
+            if race.ends_at is not None:
+                week = f"{week} – {discord.utils.format_dt(race.ends_at, style='D')}"
+        builder = self.builder(
+            "Wager race settled" if history else "Weekly Wager Race",
+            description=(
+                "Final standings for this weekly race."
+                if history
+                else "Starts every Sunday at 10:00 GMT."
+            ),
         )
+        if not history:
+            builder.persistent()
+        builder.field("Status", status).field("Standings", "\n".join(standings))
+        if week:
+            builder.field("Week", week)
+        if not history:
+            builder.field("Ends", ends or "—")
+        elif race.settled_at is not None:
+            builder.field("Settled", discord.utils.format_dt(race.settled_at, style="F"))
+        panel = builder.build()
+        panel.allowed_mentions = discord.AllowedMentions(users=True, roles=False, everyone=False)
+        return panel
 
     def rain_payout(self, rain: RainRecord, share: SolAmount) -> CasinoPanel:
         math = self._container.math

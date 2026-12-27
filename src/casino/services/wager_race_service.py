@@ -57,6 +57,12 @@ class WagerRaceService:
     async def attach_listing(self, race_id: str, channel_id: str, message_id: str) -> None:
         await self._races.set_listing_ref(race_id, channel_id, message_id)
 
+    async def attach_history(self, race_id: str, message_id: str) -> None:
+        await self._races.set_history_ref(race_id, message_id)
+
+    async def list_completed_for_guild(self, guild_id: str) -> list[WagerRaceRecord]:
+        return await self._races.list_completed_for_guild(guild_id)
+
     async def record_wager(
         self,
         guild_id: str | None,

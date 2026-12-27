@@ -435,6 +435,26 @@ def build_admin_config(
                 page=7,
             )
         )
+        builder.add_item(
+            _ConfigChannelSelect(
+                container,
+                embeds,
+                GuildConfigSlot.WAGER_RACE_HISTORY,
+                placeholder="Wager race logs channel",
+                channel_types=text,
+                page=7,
+            )
+        )
+        builder.add_item(
+            _ConfigChannelSelect(
+                container,
+                embeds,
+                GuildConfigSlot.TIPS,
+                placeholder="Tips log channel",
+                channel_types=text,
+                page=7,
+            )
+        )
         builder.button(
             "Set prizes",
             style=discord.ButtonStyle.primary,

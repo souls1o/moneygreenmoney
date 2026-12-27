@@ -34,6 +34,7 @@ from casino.discord_bot.presentation.interactions import send_panel
 from casino.discord_bot.presentation.notifications import GameNotificationPresenter
 from casino.discord_bot.presentation.baccarat import BaccaratPresenter
 from casino.discord_bot.presentation.jackpot import JackpotPresenter
+from casino.discord_bot.presentation.public_logs import PublicLogPresenter
 from casino.discord_bot.presentation.wager_race import WagerRacePresenter
 from casino.discord_bot.presentation.rain import RainPresenter
 from casino.discord_bot.presentation.table import GameTablePresenter
@@ -61,6 +62,7 @@ class CasinoBot(commands.Bot):
         self.jackpots = JackpotPresenter(self, container)
         self.baccarat_tables = BaccaratPresenter(self, container)
         self.wager_race = WagerRacePresenter(self, container)
+        self.public_logs = PublicLogPresenter(self, container)
         self.tickets = TicketPresenter(self, container)
         container.deposits.set_listeners(
             on_credited=self.admin_alerts.on_player_deposit,

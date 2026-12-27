@@ -87,3 +87,11 @@ class BalanceCog(commands.Cog):
                     fiat=fiat,
                     currency=currency,
                 )
+                usd = self._container.math.sol_to_fiat(result.amount, quote.sol_price("USD"))
+                await bot.public_logs.tip_sent(
+                    str(interaction.guild_id) if interaction.guild_id else None,
+                    str(interaction.user.id),
+                    str(member.id),
+                    result.amount,
+                    amount_usd=usd,
+                )
