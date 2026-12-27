@@ -169,6 +169,9 @@ class InviteService:
     async def find_join(self, guild_id: str, invitee_id: str) -> InviteJoinRecord | None:
         return await self._invites.find_join(guild_id, invitee_id)
 
+    async def list_for_inviter(self, guild_id: str, inviter_id: str) -> list[InviteJoinRecord]:
+        return await self._invites.list_for_inviter(guild_id, inviter_id)
+
     async def stats(self, guild_id: str, user_id: str) -> InviteStats:
         await self._users.get_or_create(user_id)
         joins = await self._invites.list_for_inviter(guild_id, user_id)
@@ -268,3 +271,4 @@ class InviteService:
             )
             latest = await self._invites.find_join(join.guild_id, join.invitee_id)
             return latest or join
+        return join

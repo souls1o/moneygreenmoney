@@ -272,6 +272,7 @@ class VerifyCodeModal(discord.ui.Modal, title="Enter verification code"):
                 "You're verified. The Member role has been added.",
             ).send_kwargs(ephemeral=True)
         )
+        await self._container.invites.on_verified(guild_id, str(interaction.user.id))
 
 
 class TargetPickModal(discord.ui.Modal):

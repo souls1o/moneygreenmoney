@@ -35,6 +35,7 @@ class InvitesCog(commands.Cog):
         self._locks: dict[int, asyncio.Lock] = {}
         self._ready: set[int] = set()
         self._queued_joins: dict[int, list[discord.Member]] = {}
+        self._pending_invitees: dict[int, set[str]] = {}
         self._settle_task: asyncio.Task[None] | None = None
 
     async def cog_load(self) -> None:
@@ -54,8 +55,14 @@ class InvitesCog(commands.Cog):
             raise InviteError("Use `/invites` in the server.")
         await self._container.rate_limits.enforce(f"invites:{interaction.user.id}")
         with LogContext.bind(userId=str(interaction.user.id), guildId=str(interaction.guild.id)):
-            await self._settle_verified(interaction.guild)
-            await self._container.invites.retry_unpaid(str(interaction.guild.id))
+            try:
+                await self._settle_inviter(interaction.guild, str(interaction.user.id))
+            except Exception:
+                self._logger.exception(
+                    "invite_command_settle_failed",
+                    guildId=str(interaction.guild.id),
+                    userId=str(interaction.user.id),
+                )
             stats = await self._container.invites.stats(str(interaction.guild.id), str(interaction.user.id))
             config = await self._container.guild_configs.get(str(interaction.guild.id))
             panel = self._embeds.invites(
@@ -65,6 +72,10 @@ class InvitesCog(commands.Cog):
             )
             await send_panel(interaction, panel, ephemeral=True)
             panel.stop()
+            asyncio.create_task(
+                self._background_settle(interaction.guild),
+                name=f"invite-settle-{interaction.guild.id}",
+            )
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
@@ -129,9 +140,22 @@ class InvitesCog(commands.Cog):
     async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
         if after.bot:
             return
-        if not await self._has_member_role(after):
+        await self._credit_if_verified(after)
+
+    @commands.Cog.listener()
+    async def on_interaction(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
             return
-        await self._container.invites.on_verified(str(after.guild.id), str(after.id))
+        await self._credit_if_verified(interaction.user)
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message) -> None:
+        if message.guild is None or message.author.bot:
+            return
+        member = message.author if isinstance(message.author, discord.Member) else message.guild.get_member(message.author.id)
+        if member is None:
+            return
+        await self._credit_if_verified(member)
 
     async def _resume_guild(self, guild: discord.Guild) -> None:
         async with self._guild_lock(guild.id):
@@ -145,6 +169,7 @@ class InvitesCog(commands.Cog):
             await self._persist_snapshot(guild)
             await self._settle_verified(guild)
             await self._container.invites.retry_unpaid(str(guild.id))
+            await self._refresh_pending_cache(guild)
             self._ready.add(guild.id)
         await self._drain_queued_joins(guild)
 
@@ -157,8 +182,7 @@ class InvitesCog(commands.Cog):
                 async with self._guild_lock(guild.id):
                     await self._handle_join(member)
                 continue
-            if await self._member_has_role(guild, member.id):
-                await self._container.invites.on_verified(str(guild.id), str(member.id))
+            await self._credit_if_verified(member)
 
     async def _handle_join(self, member: discord.Member) -> None:
         guild = member.guild
@@ -183,8 +207,14 @@ class InvitesCog(commands.Cog):
         await self._persist_snapshot(guild)
         if join is None:
             return
+        if join.is_paid():
+            self._pending_invitees.get(guild.id, set()).discard(str(member.id))
+            return
+        self._pending_invitees.setdefault(guild.id, set()).add(str(member.id))
         if await self._member_has_role(guild, member.id):
-            await self._container.invites.on_verified(str(guild.id), str(member.id))
+            paid = await self._container.invites.on_verified(str(guild.id), str(member.id))
+            if paid is not None and paid.is_paid():
+                self._pending_invitees.get(guild.id, set()).discard(str(member.id))
 
     async def _backfill_offline_joins(
         self,
@@ -421,11 +451,45 @@ class InvitesCog(commands.Cog):
             return False
         return await self._has_member_role(member)
 
-    async def _resolve_member(self, guild: discord.Guild, member_id: int) -> discord.Member | None:
+    async def _resolve_member(
+        self,
+        guild: discord.Guild,
+        member_id: int,
+        *,
+        fetch: bool = True,
+    ) -> discord.Member | None:
+        cached = guild.get_member(member_id)
+        if cached is not None or not fetch:
+            return cached
         try:
             return await guild.fetch_member(member_id)
         except (discord.NotFound, discord.HTTPException):
-            return guild.get_member(member_id)
+            return None
+
+    async def _settle_inviter(self, guild: discord.Guild, inviter_id: str) -> None:
+        config = await self._container.guild_configs.get(str(guild.id))
+        if not config.member_role_id:
+            return
+        role_id = int(config.member_role_id)
+        stats_joins = await self._container.invites.list_for_inviter(str(guild.id), inviter_id)
+        for join in stats_joins:
+            if join.is_paid():
+                continue
+            if join.verified_at is not None:
+                await self._container.invites.on_verified(str(guild.id), join.invitee_id)
+                continue
+            member = await self._resolve_member(guild, int(join.invitee_id), fetch=False)
+            if member is None:
+                continue
+            if any(role.id == role_id for role in member.roles):
+                await self._container.invites.on_verified(str(guild.id), join.invitee_id)
+
+    async def _background_settle(self, guild: discord.Guild) -> None:
+        try:
+            await self._settle_verified(guild)
+            await self._container.invites.retry_unpaid(str(guild.id))
+        except Exception:
+            self._logger.exception("invite_background_settle_failed", guildId=str(guild.id))
 
     async def _settle_verified(self, guild: discord.Guild) -> None:
         config = await self._container.guild_configs.get(str(guild.id))
@@ -438,6 +502,7 @@ class InvitesCog(commands.Cog):
                 continue
             if any(role.id == role_id for role in member.roles):
                 await self._container.invites.on_verified(str(guild.id), join.invitee_id)
+        await self._refresh_pending_cache(guild)
 
     async def _settle_loop(self) -> None:
         await self.bot.wait_until_ready()
@@ -451,6 +516,20 @@ class InvitesCog(commands.Cog):
             except Exception:
                 self._logger.exception("invite_settle_tick_failed")
             await asyncio.sleep(INVITE_SETTLE_SECONDS)
+
+    async def _refresh_pending_cache(self, guild: discord.Guild) -> None:
+        pending = await self._container.invites.pending_joins(str(guild.id))
+        self._pending_invitees[guild.id] = {join.invitee_id for join in pending if not join.is_paid()}
+
+    async def _credit_if_verified(self, member: discord.Member) -> None:
+        pending = self._pending_invitees.get(member.guild.id)
+        if pending is not None and str(member.id) not in pending:
+            return
+        if not await self._has_member_role(member):
+            return
+        join = await self._container.invites.on_verified(str(member.guild.id), str(member.id))
+        if join is not None and join.is_paid():
+            self._pending_invitees.setdefault(member.guild.id, set()).discard(str(member.id))
 
     def _guild_lock(self, guild_id: int) -> asyncio.Lock:
         lock = self._locks.get(guild_id)

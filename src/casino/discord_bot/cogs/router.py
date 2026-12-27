@@ -274,6 +274,7 @@ class ComponentRouterCog(commands.Cog):
             )
             return
         if role in interaction.user.roles:
+            await self._container.invites.on_verified(str(interaction.guild.id), str(interaction.user.id))
             await self._send_panel(
                 interaction,
                 self._embeds.success("Already verified", "You already have the Member role."),
