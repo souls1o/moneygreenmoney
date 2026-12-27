@@ -67,6 +67,7 @@ class StubSettings:
     min_rain_usd = "50"
     min_invest_usd = "1"
     max_invest_usd = "100000"
+    invite_reward_usd = "0.20"
 
     @property
     def house_fee_rate_display(self) -> str:
@@ -94,6 +95,7 @@ class FixedRandomService:
         rocket: int | None = None,
         keno: list[int] | None = None,
         hilo: list[tuple[int, int]] | None = None,
+        videopoker: list[tuple[int, int]] | None = None,
     ) -> None:
         self._side = side
         self._dice_pairs = dice_pairs
@@ -106,6 +108,7 @@ class FixedRandomService:
         self._rocket = rocket
         self._keno = keno
         self._hilo = hilo
+        self._videopoker = videopoker
         self._nonce_seq = 0
 
     def commit(self) -> FairCommitment:
@@ -191,6 +194,23 @@ class FixedRandomService:
         cards = self._hilo or [(7, 0), (12, 1), (2, 2)]
         rank, suit = cards[int(index) % len(cards)]
         return FairHilo(digest="fixed-hilo", rank=int(rank), suit=int(suit), index=int(index))
+
+    def resolve_videopoker(self, server_seed: str, client_seed: str, nonce: int):
+        from casino.domain.blackjack import BlackjackCard, card_from_index
+        from casino.utils.rng import FairVideoPoker
+
+        if self._videopoker:
+            cards = [BlackjackCard(rank=int(rank), suit=int(suit)) for rank, suit in self._videopoker]
+            seen = {(card.rank, card.suit) for card in cards}
+            for index in range(52):
+                card = card_from_index(index)
+                if (card.rank, card.suit) not in seen:
+                    cards.append(card)
+                    seen.add((card.rank, card.suit))
+            deck = tuple(cards[:52])
+        else:
+            deck = tuple(card_from_index(index) for index in range(52))
+        return FairVideoPoker(digest="fixed-videopoker", deck=deck)
 
     def resolve_baccarat(self, server_seed: str, client_seed: str, nonce: int):
         from casino.domain.baccarat import deal_baccarat_from_cards

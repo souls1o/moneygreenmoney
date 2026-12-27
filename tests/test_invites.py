@@ -1,0 +1,265 @@
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime
+from decimal import Decimal
+
+import pytest
+
+from casino.domain.invite import InviteJoinRecord, InviteJoinStatus, InviteLinkRecord, InviteStats
+from casino.discord_bot.presentation.embeds import EmbedFactory
+from casino.services.balance_service import BalanceService
+from casino.services.invite_service import InviteService
+from casino.services.ledger_service import LedgerService
+from casino.services.user_service import UserService
+from casino.utils.identifiers import IdentifierFactory
+from casino.utils.money import MathService, SolAmount
+from tests.conftest import FrozenClock, StubPriceService, StubSettings
+from tests.fakes import (
+    MemoryHouseRepository,
+    MemoryLedgerRepository,
+    MemoryTransactionRepository,
+    MemoryUserRepository,
+    NullUnitOfWorkFactory,
+)
+from tests.test_profile_history import _panel_text
+
+
+class MemoryInviteRepository:
+    def __init__(self) -> None:
+        self.links: dict[tuple[str, str], InviteLinkRecord] = {}
+        self.links_by_code: dict[str, InviteLinkRecord] = {}
+        self.joins: dict[tuple[str, str], InviteJoinRecord] = {}
+
+    async def upsert_link(self, link: InviteLinkRecord, session=None) -> InviteLinkRecord:
+        stored = deepcopy(link)
+        self.links[(link.guild_id, link.user_id)] = stored
+        self.links_by_code[link.code] = stored
+        return deepcopy(stored)
+
+    async def find_link(self, guild_id: str, user_id: str, session=None) -> InviteLinkRecord | None:
+        link = self.links.get((guild_id, user_id))
+        return deepcopy(link) if link else None
+
+    async def find_link_by_code(self, code: str, session=None) -> InviteLinkRecord | None:
+        link = self.links_by_code.get(code)
+        return deepcopy(link) if link else None
+
+    async def insert_join(self, join: InviteJoinRecord, session=None) -> bool:
+        key = (join.guild_id, join.invitee_id)
+        if key in self.joins:
+            return False
+        self.joins[key] = deepcopy(join)
+        return True
+
+    async def find_join(self, guild_id: str, invitee_id: str, session=None) -> InviteJoinRecord | None:
+        join = self.joins.get((guild_id, invitee_id))
+        return deepcopy(join) if join else None
+
+    async def replace_join(self, join: InviteJoinRecord, session=None) -> bool:
+        key = (join.guild_id, join.invitee_id)
+        current = self.joins.get(key)
+        if current is None or current.version != join.version:
+            return False
+        stored = deepcopy(join)
+        stored.version += 1
+        self.joins[key] = stored
+        join.version += 1
+        return True
+
+    async def claim_payout(
+        self,
+        guild_id: str,
+        invitee_id: str,
+        *,
+        paid_at: datetime,
+        payout_lamports: int,
+        payout_usd,
+        session=None,
+    ) -> InviteJoinRecord | None:
+        join = self.joins.get((guild_id, invitee_id))
+        if join is None or join.status is not InviteJoinStatus.JOINED or join.verified_at is None:
+            return None
+        join.status = InviteJoinStatus.PAID
+        join.paid_at = paid_at
+        join.payout_lamports = int(payout_lamports)
+        join.payout_usd = Decimal(str(payout_usd))
+        join.version += 1
+        return deepcopy(join)
+
+    async def release_payout(self, guild_id: str, invitee_id: str, session=None) -> None:
+        join = self.joins.get((guild_id, invitee_id))
+        if join is None or join.status is not InviteJoinStatus.PAID:
+            return
+        join.status = InviteJoinStatus.JOINED
+        join.paid_at = None
+        join.payout_lamports = 0
+        join.payout_usd = Decimal("0")
+        join.version += 1
+
+    async def mark_verified(self, guild_id: str, invitee_id: str, verified_at: datetime, session=None):
+        join = self.joins.get((guild_id, invitee_id))
+        if join is None or join.status is not InviteJoinStatus.JOINED:
+            return None
+        join.verified_at = verified_at
+        join.version += 1
+        return deepcopy(join)
+
+    async def list_for_inviter(self, guild_id: str, inviter_id: str, session=None) -> list[InviteJoinRecord]:
+        return [
+            deepcopy(join)
+            for join in self.joins.values()
+            if join.guild_id == guild_id and join.inviter_id == inviter_id
+        ]
+
+    async def list_pending(self, guild_id: str, session=None) -> list[InviteJoinRecord]:
+        return [
+            deepcopy(join)
+            for join in self.joins.values()
+            if join.guild_id == guild_id and join.status is InviteJoinStatus.JOINED
+        ]
+
+    async def list_paid_since(self, since: datetime | None = None, session=None) -> list[InviteJoinRecord]:
+        found: list[InviteJoinRecord] = []
+        for join in self.joins.values():
+            if join.status is not InviteJoinStatus.PAID:
+                continue
+            if since is not None and (join.paid_at is None or join.paid_at < since):
+                continue
+            found.append(deepcopy(join))
+        return found
+
+
+class InviteHarness:
+    def __init__(self) -> None:
+        self.clock = FrozenClock()
+        self.ids = IdentifierFactory()
+        self.math = MathService(300)
+        self.users_repo = MemoryUserRepository()
+        self.house_repo = MemoryHouseRepository()
+        self.house_repo.record.sol_balance_lamports = SolAmount.parse("5").lamports
+        self.invites_repo = MemoryInviteRepository()
+        ledger = LedgerService(MemoryLedgerRepository(), self.ids, self.clock)
+        balances = BalanceService(
+            self.users_repo,
+            MemoryTransactionRepository(),
+            self.house_repo,
+            ledger,
+            self.ids,
+            self.clock,
+        )
+        users = UserService(self.users_repo, self.ids, self.clock, StubSettings())  # type: ignore[arg-type]
+        self.service = InviteService(
+            self.invites_repo,  # type: ignore[arg-type]
+            users,
+            balances,
+            StubPriceService(Decimal("100")),
+            self.math,
+            self.clock,
+            NullUnitOfWorkFactory(),
+            reward_usd=Decimal("0.20"),
+        )
+
+
+@pytest.mark.asyncio
+async def test_join_without_verification_does_not_pay() -> None:
+    harness = InviteHarness()
+    await harness.service.save_link("1", "inviter", "abc", "https://discord.gg/abc")
+    join = await harness.service.record_join("1", "invitee", "abc")
+    assert join is not None
+    assert join.status is InviteJoinStatus.JOINED
+    stats = await harness.service.stats("1", "inviter")
+    assert stats.valid_invites == 0
+    assert stats.pending_invites == 1
+    inviter = await harness.users_repo.find_by_discord_id("inviter")
+    assert inviter is not None
+    assert inviter.sol_balance_lamports == 0
+
+
+@pytest.mark.asyncio
+async def test_verified_custom_invite_pays_reward_from_house() -> None:
+    harness = InviteHarness()
+    start_house = harness.house_repo.record.sol_balance_lamports
+    await harness.service.save_link("1", "inviter", "abc", "https://discord.gg/abc")
+    await harness.service.record_join("1", "invitee", "abc")
+    paid = await harness.service.on_verified("1", "invitee")
+    assert paid is not None
+    assert paid.status is InviteJoinStatus.PAID
+    expected = harness.math.fiat_to_sol(Decimal("0.20"), Decimal("100")).lamports
+    assert paid.payout_lamports == expected
+    assert paid.payout_usd == Decimal("0.20")
+    inviter = await harness.users_repo.find_by_discord_id("inviter")
+    assert inviter is not None
+    assert inviter.sol_balance_lamports == expected
+    assert harness.house_repo.record.sol_balance_lamports == start_house - expected
+    stats = await harness.service.stats("1", "inviter")
+    assert stats.valid_invites == 1
+    assert stats.pending_invites == 0
+    assert stats.paid_lamports == expected
+    assert stats.paid_usd == Decimal("0.20")
+    assert stats.reward_usd == Decimal("0.20")
+
+
+@pytest.mark.asyncio
+async def test_unknown_or_self_invite_is_ignored() -> None:
+    harness = InviteHarness()
+    await harness.service.save_link("1", "inviter", "abc", "https://discord.gg/abc")
+    assert await harness.service.record_join("1", "invitee", "other") is None
+    assert await harness.service.record_join("1", "inviter", "abc") is None
+    assert await harness.service.on_verified("1", "invitee") is None
+
+
+@pytest.mark.asyncio
+async def test_invite_pays_only_once() -> None:
+    harness = InviteHarness()
+    await harness.service.save_link("1", "inviter", "abc", "https://discord.gg/abc")
+    await harness.service.record_join("1", "invitee", "abc")
+    first = await harness.service.on_verified("1", "invitee")
+    second = await harness.service.on_verified("1", "invitee")
+    assert first is not None and second is not None
+    assert first.payout_lamports == second.payout_lamports
+    inviter = await harness.users_repo.find_by_discord_id("inviter")
+    assert inviter is not None
+    assert inviter.sol_balance_lamports == first.payout_lamports
+
+
+@pytest.mark.asyncio
+async def test_unfunded_house_leaves_invite_unpaid() -> None:
+    harness = InviteHarness()
+    harness.house_repo.record.sol_balance_lamports = 0
+    await harness.service.save_link("1", "inviter", "abc", "https://discord.gg/abc")
+    await harness.service.record_join("1", "invitee", "abc")
+    join = await harness.service.on_verified("1", "invitee")
+    assert join is not None
+    assert join.status is InviteJoinStatus.JOINED
+    assert join.verified_at is not None
+    stats = await harness.service.stats("1", "inviter")
+    assert stats.valid_invites == 0
+    assert stats.pending_invites == 1
+
+
+def test_invites_panel_shows_reward_count_and_payout() -> None:
+    factory = EmbedFactory.__new__(EmbedFactory)
+    factory._container = type(  # type: ignore[attr-defined]
+        "Container",
+        (),
+        {"math": MathService(300)},
+    )()
+    panel = factory.invites(
+        type("User", (), {"display_avatar": type("Avatar", (), {"url": "https://example.com/a.png"})()})(),
+        InviteStats(
+            reward_usd=Decimal("0.20"),
+            valid_invites=3,
+            pending_invites=1,
+            paid_lamports=6_000_000,
+            paid_usd=Decimal("0.60"),
+            invite_url="https://discord.gg/abc",
+        ),
+        member_role_configured=True,
+    )
+    text = _panel_text(panel)
+    assert "$0.20" in text
+    assert "3" in text
+    assert "$0.60" in text
+    assert "https://discord.gg/abc" in text
+    panel.stop()

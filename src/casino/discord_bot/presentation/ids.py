@@ -62,6 +62,7 @@ class ComponentIdCodec:
     TARGET_LOCK = "tg:lock:"
     TICKET_TOPIC = "ticket:topic"
     TICKET_CLOSE = "ticket:close:"
+    HELP_CATEGORY = "help:cat:"
     JP_JOIN = "jp:join:"
     BC_PLAYER = "bc:p:"
     BC_BANKER = "bc:b:"
@@ -88,6 +89,11 @@ class ComponentIdCodec:
     HL_CASH = "hl:cash:"
     HL_NEW = "hl:new:"
     HL_BET = "hl:bet:"
+    VP_HOLD = "vp:h:"
+    VP_DRAW = "vp:draw:"
+    VP_NEW = "vp:new:"
+    VP_BET = "vp:bet:"
+    VP_PAY = "vp:pay:"
 
     def join(self, game_id: str) -> str:
         return f"{self.JOIN}{game_id}"
@@ -417,6 +423,54 @@ class ComponentIdCodec:
 
     def parse_hilo_bet(self, custom_id: str) -> str | None:
         return custom_id[len(self.HL_BET) :] if custom_id.startswith(self.HL_BET) else None
+
+    def videopoker_hold(self, game_id: str, index: int) -> str:
+        return f"{self.VP_HOLD}{game_id}:{int(index)}"
+
+    def videopoker_draw(self, game_id: str) -> str:
+        return f"{self.VP_DRAW}{game_id}"
+
+    def videopoker_new(self, game_id: str) -> str:
+        return f"{self.VP_NEW}{game_id}"
+
+    def videopoker_bet(self, game_id: str) -> str:
+        return f"{self.VP_BET}{game_id}"
+
+    def videopoker_paytable(self, game_id: str) -> str:
+        return f"{self.VP_PAY}{game_id}"
+
+    def parse_videopoker_hold(self, custom_id: str) -> tuple[str, int] | None:
+        if not custom_id.startswith(self.VP_HOLD):
+            return None
+        remainder = custom_id[len(self.VP_HOLD) :]
+        game_id, separator, raw_index = remainder.rpartition(":")
+        if not separator or not game_id:
+            return None
+        try:
+            return game_id, int(raw_index)
+        except ValueError:
+            return None
+
+    def parse_videopoker_draw(self, custom_id: str) -> str | None:
+        return custom_id[len(self.VP_DRAW) :] if custom_id.startswith(self.VP_DRAW) else None
+
+    def parse_videopoker_new(self, custom_id: str) -> str | None:
+        return custom_id[len(self.VP_NEW) :] if custom_id.startswith(self.VP_NEW) else None
+
+    def parse_videopoker_bet(self, custom_id: str) -> str | None:
+        return custom_id[len(self.VP_BET) :] if custom_id.startswith(self.VP_BET) else None
+
+    def parse_videopoker_paytable(self, custom_id: str) -> str | None:
+        return custom_id[len(self.VP_PAY) :] if custom_id.startswith(self.VP_PAY) else None
+
+    def help_category(self, owner_id: str) -> str:
+        return f"{self.HELP_CATEGORY}{owner_id}"
+
+    def parse_help_category(self, custom_id: str) -> str | None:
+        if not custom_id.startswith(self.HELP_CATEGORY):
+            return None
+        owner_id = custom_id[len(self.HELP_CATEGORY) :]
+        return owner_id or None
 
     def parse_history(self, custom_id: str) -> HistoryTarget | None:
         if not custom_id.startswith(self.HISTORY):

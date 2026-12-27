@@ -16,6 +16,7 @@ from casino.domain.blackjack import BlackjackCard
 from casino.domain.enums import BaccaratStatus
 from casino.domain.records import UserRecord
 from casino.errors import BaccaratError
+from casino.services.affiliate_service import AffiliateService
 from casino.services.baccarat_service import BaccaratService
 from casino.services.balance_service import BalanceService
 from casino.services.ledger_service import LedgerService
@@ -71,6 +72,7 @@ class BaccaratHarness:
         )
         settings = StubSettings()
         users = UserService(self.users_repo, self.ids, self.clock, settings)  # type: ignore[arg-type]
+        self.affiliates = AffiliateService(self.users_repo, users, balances, self.clock)
         self.service = BaccaratService(
             self.tables_repo,
             users,
@@ -85,6 +87,7 @@ class BaccaratHarness:
             NullUnitOfWorkFactory(),
             settings,  # type: ignore[arg-type]
             self.house_repo,
+            affiliates=self.affiliates,
         )
 
     def seed_user(self, discord_id: str, sol: str = "10") -> UserRecord:

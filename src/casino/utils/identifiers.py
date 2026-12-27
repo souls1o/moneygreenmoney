@@ -21,6 +21,7 @@ class IdentifierFactory:
         GameType.TOWER: "tw",
         GameType.ROCKET: "rk",
         GameType.HILO: "hl",
+        GameType.VIDEOPOKER: "vp",
     }
     LEDGER_PREFIX = "ld"
     TX_PREFIX = "tx"

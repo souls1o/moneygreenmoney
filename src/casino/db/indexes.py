@@ -15,6 +15,8 @@ from casino.db.mongo import (
     COLLECTION_JACKPOTS,
     COLLECTION_BACCARAT,
     COLLECTION_WAGER_RACES,
+    COLLECTION_INVITE_LINKS,
+    COLLECTION_INVITE_JOINS,
     COLLECTION_TRANSACTIONS,
     COLLECTION_USERS,
     MongoDatabase,
@@ -136,6 +138,19 @@ class IndexInstaller:
                 IndexModel([("raceId", ASCENDING)], unique=True),
                 IndexModel([("guildId", ASCENDING), ("status", ASCENDING)]),
                 IndexModel([("status", ASCENDING), ("endsAt", ASCENDING)]),
+            ]
+        )
+        await db[COLLECTION_INVITE_LINKS].create_indexes(
+            [
+                IndexModel([("code", ASCENDING)], unique=True),
+                IndexModel([("guildId", ASCENDING), ("userId", ASCENDING)], unique=True),
+            ]
+        )
+        await db[COLLECTION_INVITE_JOINS].create_indexes(
+            [
+                IndexModel([("guildId", ASCENDING), ("inviteeId", ASCENDING)], unique=True),
+                IndexModel([("guildId", ASCENDING), ("inviterId", ASCENDING), ("status", ASCENDING)]),
+                IndexModel([("status", ASCENDING), ("paidAt", DESCENDING)]),
             ]
         )
         await db[COLLECTION_TICKETS].create_indexes(

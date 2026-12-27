@@ -581,6 +581,11 @@ class MemoryGameRepository:
             hilo_suits=list(game.hilo_suits),
             hilo_guesses=list(game.hilo_guesses),
             hilo_hit=game.hilo_hit,
+            poker_deck=list(game.poker_deck),
+            poker_cards=list(game.poker_cards),
+            poker_held=list(game.poker_held),
+            poker_next=game.poker_next,
+            poker_hand=game.poker_hand,
         )
 
 
@@ -650,6 +655,20 @@ class MemoryTransactionRepository:
             if transaction.user_id in {None, HOUSE_USER_ID}:
                 continue
             if transaction.type not in {TransactionType.DEPOSIT, TransactionType.WITHDRAWAL}:
+                continue
+            if transaction.status is not TransactionStatus.CONFIRMED:
+                continue
+            if since is not None and (transaction.created_at is None or transaction.created_at < since):
+                continue
+            found.append(transaction)
+        return found
+
+    async def list_affiliate_payouts_since(self, since: datetime | None = None) -> list[TransactionRecord]:
+        found: list[TransactionRecord] = []
+        for transaction in self.items.values():
+            if transaction.user_id in {None, HOUSE_USER_ID}:
+                continue
+            if transaction.type is not TransactionType.AFFILIATE:
                 continue
             if transaction.status is not TransactionStatus.CONFIRMED:
                 continue

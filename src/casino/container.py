@@ -25,6 +25,7 @@ from casino.repositories.ticket_repository import TicketRepository
 from casino.repositories.rate_limit_repository import RateLimitRepository
 from casino.repositories.transaction_repository import TransactionRepository
 from casino.repositories.user_repository import UserRepository
+from casino.repositories.invite_repository import InviteRepository
 from casino.repositories.wager_race_repository import WagerRaceRepository
 from casino.services.admin_service import AdminService
 from casino.services.affiliate_service import AffiliateService
@@ -35,6 +36,7 @@ from casino.services.deposit_service import DepositService
 from casino.services.game_service import GameService
 from casino.services.guild_config_service import GuildConfigService
 from casino.services.house_stats_service import HouseStatsService
+from casino.services.invite_service import InviteService
 from casino.services.investor_service import InvestorService
 from casino.services.jackpot_service import JackpotService
 from casino.services.ledger_service import LedgerService
@@ -84,6 +86,7 @@ class AppContainer:
     balances: BalanceService
     ledger: LedgerService
     affiliates: AffiliateService
+    invites: InviteService
     games: GameService
     deposits: DepositService
     withdrawals: WithdrawalService
@@ -223,6 +226,17 @@ class ContainerFactory:
             Decimal(settings.max_invest_usd),
         )
         affiliates = AffiliateService(users_repo, users, balances, clock)
+        invites_repo = InviteRepository(mongo, mapper)
+        invites = InviteService(
+            invites_repo,
+            users,
+            balances,
+            price,
+            math,
+            clock,
+            uow,
+            reward_usd=Decimal(settings.invite_reward_usd),
+        )
         games = GameService(
             games_repo,
             users_repo,
@@ -242,8 +256,9 @@ class ContainerFactory:
             baccarat_repository=baccarat_repo,
         )
         guild_configs = GuildConfigService(guild_config_repo, clock)
+        wager_races_repo = WagerRaceRepository(mongo, mapper)
         wager_races = WagerRaceService(
-            WagerRaceRepository(mongo, mapper),
+            wager_races_repo,
             guild_configs,
             balances,
             house_repo,
@@ -263,6 +278,7 @@ class ContainerFactory:
             transaction_repository=tx_repo,
             baccarat_repository=baccarat_repo,
             wager_race_repository=wager_races_repo,
+            invite_repository=invites_repo,
         )
         investors = InvestorService(
             users,
@@ -361,6 +377,7 @@ class ContainerFactory:
             settings,
             house_repo,
             wager_races=wager_races,
+            affiliates=affiliates,
         )
         baccarat_worker = BaccaratWorker(baccarat)
         wager_race_worker = WagerRaceWorker(wager_races)
@@ -383,6 +400,7 @@ class ContainerFactory:
             balances=balances,
             ledger=ledger,
             affiliates=affiliates,
+            invites=invites,
             games=games,
             deposits=deposits,
             withdrawals=WithdrawalService(

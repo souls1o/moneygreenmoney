@@ -9,14 +9,17 @@ from casino.domain.rain import rain_status_texts
 from casino.discord_bot.cogs.admin import AdminCog
 from casino.discord_bot.cogs.affiliate import AffiliateCog
 from casino.discord_bot.cogs.balance import BalanceCog
+from casino.discord_bot.cogs.help import HelpCog
 from casino.discord_bot.cogs.blackjack import BlackjackCog
 from casino.discord_bot.cogs.coinflip import CoinflipCog
 from casino.discord_bot.cogs.dice import DiceCog
+from casino.discord_bot.cogs.invites import InvitesCog
 from casino.discord_bot.cogs.invest import InvestCog
 from casino.discord_bot.cogs.baccarat import BaccaratCog
 from casino.discord_bot.cogs.limbo import LimboCog
 from casino.discord_bot.cogs.mines import MinesCog
 from casino.discord_bot.cogs.hilo import HiloCog
+from casino.discord_bot.cogs.videopoker import VideoPokerCog
 from casino.discord_bot.cogs.rocket import RocketCog
 from casino.discord_bot.cogs.tower import TowerCog
 from casino.discord_bot.cogs.target import TargetCog
@@ -86,6 +89,7 @@ class CasinoBot(commands.Bot):
             on_open=self.wager_race.on_open,
         )
         await self.add_cog(BalanceCog(self, self.container))
+        await self.add_cog(HelpCog(self, self.container))
         await self.add_cog(CoinflipCog(self, self.container))
         await self.add_cog(DiceCog(self, self.container))
         await self.add_cog(BlackjackCog(self, self.container))
@@ -96,8 +100,10 @@ class CasinoBot(commands.Bot):
         await self.add_cog(TowerCog(self, self.container))
         await self.add_cog(RocketCog(self, self.container))
         await self.add_cog(HiloCog(self, self.container))
+        await self.add_cog(VideoPokerCog(self, self.container))
         await self.add_cog(ProfileCog(self, self.container))
         await self.add_cog(AffiliateCog(self, self.container))
+        await self.add_cog(InvitesCog(self, self.container))
         await self.add_cog(InvestCog(self, self.container))
         await self.add_cog(SettingsCog(self, self.container))
         await self.add_cog(AdminCog(self, self.container))

@@ -24,6 +24,11 @@ class AffiliateError(ValidationError):
     user_message = "That affiliate action is not allowed."
 
 
+class InviteError(ValidationError):
+    code = "invite_error"
+    user_message = "That invite action is not allowed."
+
+
 class InvestorError(ValidationError):
     code = "investor_error"
     user_message = "That investor action is not allowed."

@@ -108,6 +108,12 @@ class FairHilo:
 
 
 @dataclass(frozen=True, slots=True)
+class FairVideoPoker:
+    digest: str
+    deck: tuple[BlackjackCard, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class FairTarget:
     digest: str
     value: int
@@ -345,6 +351,25 @@ class ProvablyFairService:
         rank = int(digest[:8], 16) % 13 + 1
         suit = int(digest[8:16], 16) % 4
         return FairHilo(digest=digest, rank=rank, suit=suit, index=int(index))
+
+    def resolve_videopoker(
+        self, server_seed: str, client_seed: str, nonce: int
+    ) -> FairVideoPoker:
+        remaining = list(range(52))
+        drawn: list[int] = []
+        digest = ""
+        for index in range(52):
+            digest = hmac.new(
+                server_seed.encode("utf-8"),
+                f"{client_seed}:{nonce}:videopoker:{index}".encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            pick = int(digest[:8], 16) % len(remaining)
+            drawn.append(remaining.pop(pick))
+        return FairVideoPoker(
+            digest=digest,
+            deck=tuple(card_from_index(card) for card in drawn),
+        )
 
     def resolve_jackpot(
         self,

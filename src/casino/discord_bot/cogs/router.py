@@ -8,6 +8,7 @@ from casino.discord_bot.presentation.builder import CasinoPanel
 from casino.discord_bot.presentation.embeds import EmbedFactory
 from casino.discord_bot.presentation.errors import DiscordErrorPresenter
 from casino.discord_bot.presentation.interactions import send_panel
+from casino.discord_bot.presentation.help_view import build_help_panel, can_see_admin_help
 from casino.discord_bot.presentation.ids import ComponentIdCodec
 from casino.discord_bot.presentation.modals import (
     ProvablyFairCheckModal,
@@ -20,6 +21,7 @@ from casino.discord_bot.presentation.modals import (
     TowerBetModal,
     RocketBetModal,
     HiloBetModal,
+    VideoPokerBetModal,
     TargetPickModal,
     TicketCloseModal,
     TicketCreateModal,
@@ -70,6 +72,8 @@ class ComponentRouterCog(commands.Cog):
                 "tw:",
                 "rk:",
                 "hl:",
+                "vp:",
+                "help:",
             )
         )
         if not handled:
@@ -181,6 +185,20 @@ class ComponentRouterCog(commands.Cog):
                 await interaction.response.send_modal(
                     HiloBetModal(self._container, self._embeds, self._errors, game_id)
                 )
+            elif (held := self._ids.parse_videopoker_hold(custom_id)):
+                await self._on_videopoker_hold(interaction, held[0], held[1])
+            elif (game_id := self._ids.parse_videopoker_draw(custom_id)):
+                await self._on_videopoker_draw(interaction, game_id)
+            elif (game_id := self._ids.parse_videopoker_new(custom_id)):
+                await self._on_videopoker_new(interaction, game_id)
+            elif (game_id := self._ids.parse_videopoker_bet(custom_id)):
+                await interaction.response.send_modal(
+                    VideoPokerBetModal(self._container, self._embeds, self._errors, game_id)
+                )
+            elif self._ids.parse_videopoker_paytable(custom_id):
+                await self._send_panel(
+                    interaction, self._embeds.videopoker_paytable(), ephemeral=True
+                )
             elif (target := self._ids.parse_blackjack(custom_id)):
                 await self._on_blackjack(interaction, target.game_id, target.action)
             elif (rain_id := self._ids.parse_rain_join(custom_id)):
@@ -193,6 +211,8 @@ class ComponentRouterCog(commands.Cog):
                 await self._on_history(interaction, target.user_id, target.page)
             elif custom_id == self._ids.TICKET_TOPIC:
                 await self._on_ticket_topic(interaction)
+            elif (owner_id := self._ids.parse_help_category(custom_id)):
+                await self._on_help_category(interaction, owner_id)
             elif (ticket_id := self._ids.parse_ticket_close(custom_id)):
                 await interaction.response.send_modal(
                     TicketCloseModal(self._container, self._embeds, self._errors, ticket_id)
@@ -215,6 +235,7 @@ class ComponentRouterCog(commands.Cog):
             or self._ids.parse_tower_bet(custom_id)
             or self._ids.parse_rocket_bet(custom_id)
             or self._ids.parse_hilo_bet(custom_id)
+            or self._ids.parse_videopoker_bet(custom_id)
             or self._ids.parse_house_baccarat_bet(custom_id)
             or self._ids.parse_baccarat_bet(custom_id)
             or self._ids.parse_jackpot_join(custom_id)
@@ -532,6 +553,26 @@ class ComponentRouterCog(commands.Cog):
                 game_id, str(interaction.user.id), interaction=interaction
             )
 
+    async def _on_videopoker_hold(
+        self, interaction: discord.Interaction, game_id: str, index: int
+    ) -> None:
+        with LogContext.bind(userId=str(interaction.user.id), gameId=game_id):
+            await self._tables().handle_videopoker_hold(
+                game_id, str(interaction.user.id), index, interaction=interaction
+            )
+
+    async def _on_videopoker_draw(self, interaction: discord.Interaction, game_id: str) -> None:
+        with LogContext.bind(userId=str(interaction.user.id), gameId=game_id):
+            await self._tables().handle_videopoker_draw(
+                game_id, str(interaction.user.id), interaction=interaction
+            )
+
+    async def _on_videopoker_new(self, interaction: discord.Interaction, game_id: str) -> None:
+        with LogContext.bind(userId=str(interaction.user.id), gameId=game_id):
+            await self._tables().handle_videopoker_redeal(
+                game_id, str(interaction.user.id), interaction=interaction
+            )
+
     async def _on_baccarat_bet(self, interaction: discord.Interaction, baccarat_id: str, side) -> None:
         table = await self._container.baccarat.get(baccarat_id)
         if not table.is_open():
@@ -663,6 +704,25 @@ class ComponentRouterCog(commands.Cog):
         if not isinstance(self.bot, CasinoBot):
             raise RuntimeError("Casino bot is not ready.")
         return self.bot.tickets
+
+    async def _on_help_category(self, interaction: discord.Interaction, owner_id: str) -> None:
+        if str(interaction.user.id) != owner_id:
+            await self._send_panel(
+                interaction,
+                self._embeds.error("Only the player who opened help can change this."),
+                ephemeral=True,
+            )
+            return
+        values = (interaction.data or {}).get("values") or []
+        category = str(values[0]) if values else "overview"
+        panel = build_help_panel(
+            self._embeds,
+            owner_id=owner_id,
+            category=category,
+            admin=can_see_admin_help(interaction, self._container),
+        )
+        await interaction.edit_original_response(**panel.edit_kwargs())
+        panel.stop()
 
     async def _on_ticket_topic(self, interaction: discord.Interaction) -> None:
         values = (interaction.data or {}).get("values") or []

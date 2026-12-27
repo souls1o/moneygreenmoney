@@ -14,6 +14,7 @@ from casino.domain.enums import (
     TransactionType,
     WagerRaceStatus,
 )
+from casino.domain.invite import InviteJoinRecord, InviteJoinStatus
 from casino.domain.records import (
     HOUSE_USER_ID,
     GameRecord,
@@ -283,6 +284,69 @@ class TestHouseStatsCalculator:
         month = report.timeframes[2]
         assert month.wager_race_lamports == 165_000_000
         assert month.house_net_lamports == 120_000_000 - 165_000_000
+
+    def test_invite_payouts_reduce_house_net(self) -> None:
+        now = datetime(2026, 9, 7, 12, 0, tzinfo=UTC)
+        paid = InviteJoinRecord(
+            guild_id="1",
+            invitee_id="invitee",
+            inviter_id="inviter",
+            invite_code="abc",
+            status=InviteJoinStatus.PAID,
+            payout_lamports=2_500_000,
+            paid_at=now - timedelta(hours=2),
+        )
+        pending = InviteJoinRecord(
+            guild_id="1",
+            invitee_id="pending",
+            inviter_id="inviter",
+            invite_code="abc",
+            status=InviteJoinStatus.JOINED,
+            payout_lamports=2_500_000,
+        )
+        report = HouseStatsCalculator().report(
+            games=[],
+            open_tables=0,
+            treasury=HouseTreasuryRecord(sol_balance_lamports=0),
+            sol_price_usd=Decimal("100"),
+            now=now,
+            invites=[paid, pending],
+        )
+        day = report.timeframes[0]
+        assert day.invite_lamports == 2_500_000
+        assert day.house_net_lamports == -2_500_000
+
+    def test_affiliate_payouts_reduce_house_net(self) -> None:
+        now = datetime(2026, 9, 7, 12, 0, tzinfo=UTC)
+        paid = TransactionRecord(
+            transaction_id="aff-1",
+            type=TransactionType.AFFILIATE,
+            status=TransactionStatus.CONFIRMED,
+            amount_lamports=75_000,
+            amount_usd=Decimal("0.0075"),
+            user_id="ref",
+            created_at=now - timedelta(hours=1),
+        )
+        house_debit = TransactionRecord(
+            transaction_id="aff-house",
+            type=TransactionType.AFFILIATE,
+            status=TransactionStatus.CONFIRMED,
+            amount_lamports=75_000,
+            amount_usd=Decimal("0.0075"),
+            user_id=HOUSE_USER_ID,
+            created_at=now - timedelta(hours=1),
+        )
+        report = HouseStatsCalculator().report(
+            games=[],
+            open_tables=0,
+            treasury=HouseTreasuryRecord(sol_balance_lamports=0),
+            sol_price_usd=Decimal("100"),
+            now=now,
+            affiliates=[paid, house_debit],
+        )
+        day = report.timeframes[0]
+        assert day.affiliate_lamports == 75_000
+        assert day.house_net_lamports == -75_000
 
 
 @pytest.mark.asyncio

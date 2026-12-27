@@ -7,6 +7,7 @@ from decimal import Decimal
 
 from casino.domain.enums import BaccaratStatus, GameStatus, JackpotStatus, TransactionType, WagerRaceStatus
 from casino.domain.investor import equity_lamports
+from casino.domain.invite import InviteJoinRecord
 from casino.domain.records import (
     GameRecord,
     HouseStatsReport,
@@ -25,6 +26,7 @@ from casino.repositories.house_repository import HouseRepository
 from casino.repositories.baccarat_repository import BaccaratRepository
 from casino.repositories.jackpot_repository import JackpotRepository
 from casino.repositories.transaction_repository import TransactionRepository
+from casino.repositories.invite_repository import InviteRepository
 from casino.repositories.wager_race_repository import WagerRaceRepository
 from casino.services.price_service import PriceService
 from casino.solana_client.rpc import SolanaRpcGateway
@@ -67,6 +69,8 @@ class HouseStatsCalculator:
         baccarats: Sequence[BaccaratRecord] = (),
         transactions: Sequence[TransactionRecord] = (),
         wager_races: Sequence[WagerRaceRecord] = (),
+        invites: Sequence[InviteJoinRecord] = (),
+        affiliates: Sequence[TransactionRecord] = (),
     ) -> HouseStatsReport:
         aware_now = self._require_utc(now)
         pool = treasury.pool_shares()
@@ -91,6 +95,8 @@ class HouseStatsCalculator:
                     now=aware_now,
                     baccarats=baccarats,
                     wager_races=wager_races,
+                    invites=invites,
+                    affiliates=affiliates,
                 )
                 for window in windows
             ),
@@ -110,6 +116,8 @@ class HouseStatsCalculator:
         now: datetime,
         baccarats: Sequence[BaccaratRecord] = (),
         wager_races: Sequence[WagerRaceRecord] = (),
+        invites: Sequence[InviteJoinRecord] = (),
+        affiliates: Sequence[TransactionRecord] = (),
     ) -> TimeframeStats:
         since = None if window.delta is None else now - window.delta
         selected = [game for game in games if self._in_window(game, since=since, now=now)]
@@ -164,6 +172,22 @@ class HouseStatsCalculator:
             paid = race.payout_lamports()
             wager_race_lamports += paid
             house_net -= paid
+        invite_lamports = 0
+        for join in invites:
+            if not join.is_paid() or not self._resolved_in_window(join.paid_at, since=since, now=now):
+                continue
+            invite_lamports += int(join.payout_lamports)
+            house_net -= int(join.payout_lamports)
+        affiliate_lamports = 0
+        for payout in affiliates:
+            if payout.user_id in {None, HOUSE_USER_ID}:
+                continue
+            if payout.type is not TransactionType.AFFILIATE:
+                continue
+            if not self._tx_in_window(payout, since=since, now=now):
+                continue
+            affiliate_lamports += int(payout.amount_lamports)
+            house_net -= int(payout.amount_lamports)
         deposits_usd = Decimal("0")
         withdrawals_usd = Decimal("0")
         for tx in transactions:
@@ -192,6 +216,8 @@ class HouseStatsCalculator:
             withdrawals_usd=withdrawals_usd,
             house_games_pnl_usd=house_games_pnl_usd,
             wager_race_lamports=wager_race_lamports,
+            invite_lamports=invite_lamports,
+            affiliate_lamports=affiliate_lamports,
         )
 
     def _in_window(self, game: GameRecord, *, since: datetime | None, now: datetime) -> bool:
@@ -254,6 +280,7 @@ class HouseStatsService:
         baccarat_repository: BaccaratRepository | None = None,
         transaction_repository: TransactionRepository | None = None,
         wager_race_repository: WagerRaceRepository | None = None,
+        invite_repository: InviteRepository | None = None,
     ) -> None:
         self._games = game_repository
         self._house = house_repository
@@ -265,6 +292,7 @@ class HouseStatsService:
         self._baccarat = baccarat_repository
         self._transactions = transaction_repository
         self._wager_races = wager_race_repository
+        self._invites = invite_repository
         self._logger = get_logger("casino.house_stats")
 
     async def snapshot(self) -> HouseStatsReport:
@@ -282,6 +310,12 @@ class HouseStatsService:
         wager_races: list[WagerRaceRecord] = []
         if self._wager_races is not None:
             wager_races = await self._wager_races.list_completed_since(treasury.stats_reset_at)
+        invites: list[InviteJoinRecord] = []
+        if self._invites is not None:
+            invites = await self._invites.list_paid_since(treasury.stats_reset_at)
+        affiliates: list[TransactionRecord] = []
+        if self._transactions is not None:
+            affiliates = await self._transactions.list_affiliate_payouts_since(treasury.stats_reset_at)
         quote = await self._prices.get_quote(allow_stale=True)
         return self._calculator.report(
             games=games,
@@ -294,6 +328,8 @@ class HouseStatsService:
             baccarats=baccarats,
             transactions=transactions,
             wager_races=wager_races,
+            invites=invites,
+            affiliates=affiliates,
         )
 
     async def _super_wallet_balance(self) -> int:

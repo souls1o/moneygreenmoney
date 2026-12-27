@@ -203,6 +203,11 @@ class GameRecord:
     hilo_suits: list[int] = field(default_factory=list)
     hilo_guesses: list[str] = field(default_factory=list)
     hilo_hit: int | None = None
+    poker_deck: list[BlackjackCard] = field(default_factory=list)
+    poker_cards: list[BlackjackCard] = field(default_factory=list)
+    poker_held: list[bool] = field(default_factory=list)
+    poker_next: int = 0
+    poker_hand: str | None = None
 
     @property
     def bet_amount(self) -> SolAmount:
@@ -259,6 +264,9 @@ class GameRecord:
     def is_hilo(self) -> bool:
         return self.game_type is GameType.HILO
 
+    def is_videopoker(self) -> bool:
+        return self.game_type is GameType.VIDEOPOKER
+
     def is_vs_house(self) -> bool:
         return (
             self.is_blackjack()
@@ -269,6 +277,7 @@ class GameRecord:
             or self.is_rocket()
             or self.is_keno()
             or self.is_hilo()
+            or self.is_videopoker()
         )
 
     def current_blackjack_hand(self) -> BlackjackHand | None:
@@ -293,6 +302,7 @@ class GameRecord:
             and not self.is_rocket()
             and not self.is_keno()
             and not self.is_hilo()
+            and not self.is_videopoker()
             and not self.is_baccarat()
             and self.status is GameStatus.ACTIVE
         )
@@ -332,6 +342,7 @@ class GameRecord:
             or self.is_rocket()
             or self.is_keno()
             or self.is_hilo()
+            or self.is_videopoker()
         ):
             return "vs House"
         if self.is_jackpot():
@@ -523,6 +534,7 @@ class GameRecord:
             or self.is_rocket()
             or self.is_keno()
             or self.is_hilo()
+            or self.is_videopoker()
         ):
             payout = self._vs_house_payout_fiat()
             if self.is_baccarat():
@@ -577,6 +589,7 @@ class GameRecord:
             or self.is_rocket()
             or self.is_keno()
             or self.is_hilo()
+            or self.is_videopoker()
             or self.is_baccarat()
         ):
             return False
@@ -653,6 +666,7 @@ class GuildConfigRecord:
             GameType.ROCKET,
             GameType.KENO,
             GameType.HILO,
+            GameType.VIDEOPOKER,
             GameType.BACCARAT,
         }:
             return self.blackjack_outcomes_channel_id
@@ -674,6 +688,7 @@ class GuildConfigRecord:
             GameType.ROCKET,
             GameType.KENO,
             GameType.HILO,
+            GameType.VIDEOPOKER,
             GameType.BACCARAT,
         }:
             return None
@@ -991,6 +1006,8 @@ class TimeframeStats:
     withdrawals_usd: Decimal = Decimal("0")
     house_games_pnl_usd: Decimal = Decimal("0")
     wager_race_lamports: int = 0
+    invite_lamports: int = 0
+    affiliate_lamports: int = 0
 
 
 @dataclass(frozen=True, slots=True)

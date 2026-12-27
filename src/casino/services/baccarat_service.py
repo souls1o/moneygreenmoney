@@ -46,6 +46,7 @@ class BaccaratService:
         settings: Settings,
         house_repository,
         wager_races=None,
+        affiliates=None,
     ) -> None:
         self._tables = baccarat_repository
         self._users = user_service
@@ -61,6 +62,7 @@ class BaccaratService:
         self._settings = settings
         self._house = house_repository
         self._wager_races = wager_races
+        self._affiliates = affiliates
         self._logger = get_logger("casino.baccarat")
 
     async def get(self, baccarat_id: str) -> BaccaratRecord:
@@ -397,6 +399,17 @@ class BaccaratService:
                     self._logger.exception(
                         "wager_race_record_failed", userId=player_id, baccaratId=table.baccarat_id
                     )
+            if self._affiliates is not None:
+                affiliate_ids = await self._affiliates.settle_house_wager(
+                    player_id=player_id,
+                    wager=wager,
+                    game_type=GameType.BACCARAT,
+                    price_usd=usd_price,
+                    game_id=table.baccarat_id,
+                    baccarat_side=side,
+                    session=session,
+                )
+                table.ledger_ids.extend(affiliate_ids)
         table.house_pnl_lamports = house_pnl
 
     async def _require_house_cap(self, reserved_lamports: int, extra_lamports: int) -> None:

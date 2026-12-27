@@ -8,11 +8,14 @@ from casino.domain.affiliate import (
     AffiliateReferral,
     AffiliateStats,
     affiliate_cut_lamports,
+    affiliate_house_cut_lamports,
     affiliate_rate_bps,
+    house_game_edge_bps,
 )
-from casino.domain.enums import LedgerEntryType, TransactionType
+from casino.domain.baccarat import BaccaratSide
+from casino.domain.enums import GameType, LedgerEntryType, TransactionType
 from casino.domain.records import GameRecord, UserRecord, is_house_seat
-from casino.errors import AffiliateError
+from casino.errors import AffiliateError, InsufficientHouseReserveError
 from casino.logging.logger import get_logger
 from casino.repositories.user_repository import UserRepository
 from casino.services.balance_service import BalanceService
@@ -22,7 +25,7 @@ from casino.utils.money import SolAmount
 
 
 class AffiliateService:
-    """One immutable referrer per player. Pays a cut of collected house fee only."""
+    """One immutable referrer per player. PvP pays a cut of the fee; house games pay a cut of expected edge."""
 
     def __init__(
         self,
@@ -107,6 +110,58 @@ class AffiliateService:
             cut = affiliate_cut_lamports(collected_fee.lamports, rate, len(human_winners))
             if cut > 0:
                 payouts[user.referred_by] = payouts.get(user.referred_by, 0) + cut
+        return await self._pay_affiliates(payouts, price_usd=price_usd, game_id=game.game_id, session=session)
+
+    async def settle_house_wager(
+        self,
+        *,
+        player_id: str,
+        wager: SolAmount,
+        game_type: GameType,
+        price_usd: Decimal,
+        game_id: str,
+        baccarat_side: BaccaratSide | None = None,
+        mistake_lamports: int = 0,
+        session: AsyncIOMotorClientSession | None = None,
+    ) -> list[str]:
+        if wager.is_zero() or is_house_seat(player_id):
+            return []
+        edge_bps = house_game_edge_bps(game_type, baccarat_side=baccarat_side)
+        if edge_bps <= 0 and mistake_lamports <= 0:
+            return []
+        user = await self._users.find_by_discord_id(player_id, session=session)
+        if user is None or not user.referred_by or user.referred_by == player_id:
+            return []
+        if is_house_seat(user.referred_by):
+            return []
+        rate = affiliate_rate_bps(user.referred_wagered_usd)
+        cut = affiliate_house_cut_lamports(wager.lamports, edge_bps, rate, mistake_lamports)
+        if cut <= 0:
+            return []
+        try:
+            return await self._pay_affiliates(
+                {user.referred_by: cut},
+                price_usd=price_usd,
+                game_id=game_id,
+                session=session,
+            )
+        except InsufficientHouseReserveError:
+            self._logger.exception(
+                "affiliate_house_reserve_short",
+                affiliateId=user.referred_by,
+                gameId=game_id,
+                amountLamports=cut,
+            )
+            return []
+
+    async def _pay_affiliates(
+        self,
+        payouts: dict[str, int],
+        *,
+        price_usd: Decimal,
+        game_id: str,
+        session: AsyncIOMotorClientSession | None = None,
+    ) -> list[str]:
         ledger_ids: list[str] = []
         for affiliate_id, lamports in payouts.items():
             affiliate = await self._users.find_by_discord_id(affiliate_id, session=session)
@@ -116,8 +171,8 @@ class AffiliateService:
             _treasury, house_entry = await self._balances.debit_house_reserve(
                 amount=amount,
                 price_usd=price_usd,
-                description=f"Affiliate payout {game.game_id}",
-                game_id=game.game_id,
+                description=f"Affiliate payout {game_id}",
+                game_id=game_id,
                 entry_type=LedgerEntryType.AFFILIATE,
                 transaction_type=TransactionType.AFFILIATE,
                 session=session,
@@ -128,8 +183,8 @@ class AffiliateService:
                 entry_type=LedgerEntryType.AFFILIATE,
                 transaction_type=TransactionType.AFFILIATE,
                 price_usd=price_usd,
-                description=f"Affiliate payout {game.game_id}",
-                game_id=game.game_id,
+                description=f"Affiliate payout {game_id}",
+                game_id=game_id,
                 session=session,
             )
             earned_usd = amount.to_decimal() * price_usd
@@ -145,7 +200,7 @@ class AffiliateService:
             self._logger.info(
                 "affiliate_paid",
                 affiliateId=affiliate_id,
-                gameId=game.game_id,
+                gameId=game_id,
                 amountLamports=lamports,
             )
         return ledger_ids

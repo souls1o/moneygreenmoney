@@ -21,6 +21,8 @@ COLLECTION_TICKETS = "tickets"
 COLLECTION_JACKPOTS = "jackpots"
 COLLECTION_BACCARAT = "baccarat"
 COLLECTION_WAGER_RACES = "wager_races"
+COLLECTION_INVITE_LINKS = "invite_links"
+COLLECTION_INVITE_JOINS = "invite_joins"
 
 
 class MongoDatabase:

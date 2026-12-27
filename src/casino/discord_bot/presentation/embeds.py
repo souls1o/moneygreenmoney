@@ -25,6 +25,12 @@ from casino.domain.hilo import (
     hilo_next_multiplier,
     hilo_settled_multiplier,
 )
+from casino.domain.videopoker import (
+    videopoker_card_label,
+    videopoker_hand_label,
+    videopoker_multiplier,
+    videopoker_paytable_lines,
+)
 from casino.domain.rocket import (
     ROCKET_STAGES,
     format_rocket_multiplier,
@@ -38,6 +44,7 @@ from casino.domain.tower import (
     tower_visible_floors,
 )
 from casino.domain.rain import RAIN_JOIN_STATUS, RainJoinEligibility
+from casino.domain.invite import InviteStats
 from casino.domain.investor import InvestorPosition
 from casino.domain.enums import (
     BaccaratStatus,
@@ -202,6 +209,8 @@ class EmbedFactory:
             return self.rocket_table(game)
         if game.is_hilo():
             return self.hilo_table(game)
+        if game.is_videopoker():
+            return self.videopoker_table(game)
         if game.is_target():
             return self.target_table(game)
         mode_label = self._mode_label(game)
@@ -823,6 +832,105 @@ class EmbedFactory:
             )
         return builder.build()
 
+    async def videopoker_panel(self, game: GameRecord) -> CasinoPanel:
+        return self.videopoker_table(game, balance_text=await self._blackjack_balance_line(game))
+
+    def videopoker_table(
+        self,
+        game: GameRecord,
+        *,
+        actions: bool = True,
+        balance_text: str = "",
+        history: bool = False,
+    ) -> CasinoPanel:
+        playing = game.status is GameStatus.ACTIVE
+        finished = game.status is GameStatus.COMPLETED
+        cards = list(game.poker_cards)
+        held = list(game.poker_held) if len(game.poker_held) == 5 else [False] * 5
+        labels = [videopoker_card_label(card) for card in cards]
+        shown = []
+        for index, label in enumerate(labels):
+            if playing and held[index]:
+                shown.append(f"**{label}**")
+            else:
+                shown.append(label)
+        hand = videopoker_hand_label(game.poker_hand) if finished else "Jacks or Better"
+        multiplier = videopoker_multiplier(game.poker_hand) if finished else 0
+        lines = [
+            f"{self._mention(game.creator_id)} · **{hand}**"
+            + (f" · **{multiplier}x**" if finished else "")
+        ]
+        if shown:
+            lines.append("  ".join(shown))
+        if playing:
+            lines.append("Hold cards, then **Draw**.")
+        if finished:
+            change = self._player_balance_change(game, game.creator_id)
+            if multiplier > 0:
+                lines.append(f"{hand}.  {change}")
+            else:
+                lines.append(f"No win.  {change}")
+        if balance_text:
+            lines.append(balance_text)
+        title = self._vs_house_title(game, "Video poker") if history and finished else "Video poker"
+        builder = self.builder(title, description="\n".join(lines)).persistent()
+        builder.field("Wager", self._wager_usd(game)).divider()
+        if actions and playing:
+            for index, label in enumerate(labels):
+                builder.button(
+                    f"{'Held' if held[index] else 'Hold'} {label}",
+                    style=discord.ButtonStyle.success if held[index] else discord.ButtonStyle.secondary,
+                    custom_id=self._ids.videopoker_hold(game.game_id, index),
+                )
+            builder.row()
+            builder.button(
+                "Draw",
+                style=discord.ButtonStyle.primary,
+                custom_id=self._ids.videopoker_draw(game.game_id),
+            ).button(
+                "Paytable",
+                style=discord.ButtonStyle.secondary,
+                custom_id=self._ids.videopoker_paytable(game.game_id),
+            )
+        elif actions and finished:
+            builder.button(
+                "Repeat",
+                style=discord.ButtonStyle.success,
+                custom_id=self._ids.videopoker_new(game.game_id),
+            ).button(
+                "Change Bet",
+                style=discord.ButtonStyle.secondary,
+                custom_id=self._ids.videopoker_bet(game.game_id),
+            ).button(
+                "Paytable",
+                style=discord.ButtonStyle.secondary,
+                custom_id=self._ids.videopoker_paytable(game.game_id),
+            )
+        elif actions is False and finished:
+            builder.button(
+                "Verify",
+                style=discord.ButtonStyle.secondary,
+                custom_id=self._ids.verify_game(game.game_id),
+            ).button(
+                "Paytable",
+                style=discord.ButtonStyle.secondary,
+                custom_id=self._ids.videopoker_paytable(game.game_id),
+            )
+        return builder.build()
+
+    def videopoker_paytable(self) -> CasinoPanel:
+        return (
+            self.builder(
+                "Video poker paytable",
+                description=(
+                    "Jacks or Better, 8/5. Multipliers include your stake. "
+                    "Jacks or better returns the bet."
+                ),
+            )
+            .field("Pays", "\n".join(videopoker_paytable_lines()))
+            .build()
+        )
+
     def jackpot_table(self, jackpot: JackpotRecord, *, history: bool = False) -> CasinoPanel:
         from casino.domain.jackpot import max_join_lamports, win_chance
 
@@ -1204,6 +1312,8 @@ class EmbedFactory:
             return self.rocket_table(game, actions=False, history=True)
         if game.is_hilo():
             return self.hilo_table(game, actions=False, history=True)
+        if game.is_videopoker():
+            return self.videopoker_table(game, actions=False, history=True)
         if game.is_target():
             return self.target_table(game)
         title = self._game_title(game)
@@ -1320,6 +1430,7 @@ class EmbedFactory:
                 "• **Tower** — HMAC of `clientSeed:nonce:tower:floorIndex` plants the bomb on each floor.\n"
                 "• **Rocket** — HMAC of `clientSeed:nonce:rocket:drawIndex` places the fail stage.\n"
                 "• **Hi-lo** — HMAC of `clientSeed:nonce:hilo:cardIndex` picks rank and suit.\n"
+                "• **Video poker** — HMAC of `clientSeed:nonce:videopoker:drawIndex` deals the 52-card shoe.\n"
                 "• **Target** — paste nonce as `gameNonce:target:0` for the draw (1–999). "
                 "House picks use `gameNonce:target:1`."
             ),
@@ -1344,6 +1455,8 @@ class EmbedFactory:
             return self._rocket_fair(game, revealed)
         if game.is_hilo():
             return self._hilo_fair(game, revealed)
+        if game.is_videopoker():
+            return self._videopoker_fair(game, revealed)
         if game.is_target():
             return self._target_fair(game, revealed)
         return self._coinflip_fair(game, revealed)
@@ -1444,8 +1557,9 @@ class EmbedFactory:
         else:
             referrer = "Not set. Use `/affiliate @user` to lock one in. This cannot be changed."
         description = (
-            "You earn a cut of the house game fee when someone you referred wins. "
-            "House bet winnings are not shared."
+            "You earn 5–10% of expected house profit on referred house-game bets, "
+            "and 5–10% of the PvP fee when a referred player wins. "
+            "Blackjack and video poker pay the rules edge plus the EV lost on that hand's mistakes."
         )
         if just_bound:
             description = f"Referrer locked to <@{stats.referred_by}>.\n\n{description}"
@@ -1458,7 +1572,7 @@ class EmbedFactory:
         if stats.referred_by:
             own_rate = format_affiliate_rate(stats.own_rate_bps)
             own_wagered = math.format_fiat_symbol(stats.own_referred_wagered_usd, "USD")
-            own_line = f"{own_rate} of house fee · {own_wagered} wagered since bind"
+            own_line = f"{own_rate} commission · {own_wagered} wagered since bind"
             nxt = next_affiliate_tier(stats.own_referred_wagered_usd)
             if nxt is not None:
                 threshold, bps = nxt
@@ -1497,6 +1611,41 @@ class EmbedFactory:
                 "Referred players",
                 "None yet. Players lock you in with `/affiliate`.",
             )
+        return builder.build()
+
+    def invites(
+        self,
+        member: discord.abc.User,
+        stats: InviteStats,
+        *,
+        member_role_configured: bool,
+    ) -> CasinoPanel:
+        math = self._container.math
+        reward = math.format_fiat_symbol(stats.reward_usd, "USD")
+        paid = (
+            f"{math.format_fiat_symbol(stats.paid_usd, 'USD')} "
+            f"({math.format_sol(SolAmount.from_lamports(stats.paid_lamports))} SOL)"
+        )
+        link = stats.invite_url or "Invite link is not ready yet."
+        description = (
+            f"Share your custom invite. A join pays **{reward}** after the invitee verifies "
+            "and receives the Member role. Rewards come from the house book."
+        )
+        if not member_role_configured:
+            description += " An admin must set the Member role in `/admin config` before invites can pay."
+        builder = (
+            self.builder("Invites", description=description)
+            .thumbnail(member.display_avatar.url)
+            .field("Reward per invite", reward)
+            .divider()
+            .field("Valid invites", str(stats.valid_invites))
+            .divider()
+            .field("Paid out", paid)
+            .divider()
+            .field("Waiting on verification", str(stats.pending_invites))
+            .divider()
+            .field("Your invite", link)
+        )
         return builder.build()
 
     def history(
@@ -1571,6 +1720,10 @@ class EmbedFactory:
                 hilo_settled_multiplier(game.hilo_ranks, game.hilo_guesses, game.hilo_hit)
             )
             return f"Hi-lo {multi}x vs House"
+        if game.is_videopoker():
+            hand = videopoker_hand_label(game.poker_hand)
+            multi = videopoker_multiplier(game.poker_hand)
+            return f"Video poker {hand} {multi}x vs House"
         if game.is_blackjack():
             return "Blackjack vs House"
         if game.is_jackpot():
@@ -1809,6 +1962,8 @@ class EmbedFactory:
                     "**Hi-lo** — `/hilo <amount>` vs the house. Guess **higher** or **lower** than the card. "
                     "One option also wins on a **tie**: **or tie** is on lower for A–7 and on higher for 8–K. "
                     "Stacked **3%** edge. No extra 3% game fee.\n"
+                    "**Video poker** — `/videopoker <amount>` vs the house. Jacks or Better, 8/5 paytable. "
+                    "Deal five, hold any cards, then **Draw**. Royal flush pays **800x**. No extra 3% game fee.\n"
                     "**Target** — `/target <amount>` opens a table in the channel you used. Set **1v1 / 1v1v1 / 1v1v1v1**, "
                     "then **Create table**. Players **Lock number** (1–999). Closest to the HMAC draw wins. "
                     "If everyone is equally close, it's a push; if a subset ties closest, they split.\n"
@@ -1823,6 +1978,7 @@ class EmbedFactory:
                 (
                     f"PvP games take **{fee} of the total pot** when they resolve. "
                     "Blackjack and baccarat have no extra game fee. Limbo, mines, tower, rocket, and hi-lo put a 3% edge in the odds. "
+                    "Video poker uses the 8/5 Jacks or Better paytable. "
                     f"Minimum bet is **{min_bet}**. There is no player vs player max. "
                     "House games max bet is **10% of the house book**. "
                     "House-bot exposure on coinflip and dice is also **10% of the house book** per table."
@@ -1843,14 +1999,16 @@ class EmbedFactory:
                 "Affiliate",
                 (
                     "`/affiliate @user` locks a referrer. It cannot be changed. "
-                    "They earn 5–10% of the house game fee when you win, based on what you wager after the bind. "
-                    "House bet winnings are not shared."
+                    "They earn 5–10% of expected house profit on your house-game bets, "
+                    "and 5–10% of the PvP fee when you win. "
+                    "Blackjack and video poker add the EV lost when you misplay that hand. "
+                    "The rate follows what you wager after the bind."
                 ),
             )
             .divider()
             .field(
                 "Other",
-                "`/profile` · `/tip` · `/rain` · `/affiliate`. "
+                "`/profile` · `/tip` · `/rain` · `/invites` · `/affiliate`. "
             )
             .build()
         )
@@ -2266,6 +2424,8 @@ class EmbedFactory:
             f"Fees: {self._usd_then_sol(window.fees_lamports, sol_price)}\n"
             f"Call bot: {self._usd_then_sol(call_pnl, sol_price, signed=True)}\n"
             f"Wager race: {self._usd_then_sol(-window.wager_race_lamports, sol_price, signed=True)}\n"
+            f"Invites: {self._usd_then_sol(-window.invite_lamports, sol_price, signed=True)}\n"
+            f"Affiliates: {self._usd_then_sol(-window.affiliate_lamports, sol_price, signed=True)}\n"
             f"House net: {self._usd_then_sol(window.house_net_lamports, sol_price, signed=True)}"
         )
 
@@ -2782,6 +2942,41 @@ class EmbedFactory:
             .field("Game nonce", str(game.nonce))
             .divider()
             .field("Cards", cards)
+            .button("Open verifier", url=self._container.settings.verify_page_url())
+            .build()
+        )
+
+    def _videopoker_fair(self, game: GameRecord, revealed: bool) -> CasinoPanel:
+        seed = f"`{game.server_seed}`" if revealed and game.server_seed else "Hidden until the round completes"
+        cards = (
+            " ".join(videopoker_card_label(card) for card in game.poker_cards)
+            if revealed and game.poker_cards
+            else "Hidden"
+        )
+        description = (
+            f"**{self._game_title(game)}** — Jacks or Better, five cards, one draw.\n\n"
+            "**What each number means**\n"
+            "• **Server seed hash** — shown when the round starts.\n"
+            "• **Server seed** — revealed when the round ends.\n"
+            "• **Client seed** — your `/settings` client seed for this round.\n"
+            "• **Game nonce** — this round's counter.\n\n"
+            "**How to replay the shoe**\n"
+            f"HMAC-SHA256(server_seed, `{game.client_seed}:{game.nonce}:videopoker:drawIndex`). "
+            "First 8 hex characters pick the next remaining card from a 52-card deck. "
+            "The first five cards are dealt; unheld cards are replaced from the next cards in that shoe."
+        )
+        return (
+            self.builder("Provably fair check", description=description)
+            .divider()
+            .field("Server seed hash", f"`{game.server_seed_hash}`")
+            .divider()
+            .field("Server seed", seed)
+            .divider()
+            .field("Client seed", self._client_seed_display(game))
+            .divider()
+            .field("Game nonce", str(game.nonce))
+            .divider()
+            .field("Hand", cards)
             .button("Open verifier", url=self._container.settings.verify_page_url())
             .build()
         )

@@ -16,6 +16,7 @@ class GameType(StrEnum):
     ROCKET = "rocket"
     KENO = "keno"
     HILO = "hilo"
+    VIDEOPOKER = "videopoker"
 
 
 class GameMode(StrEnum):
@@ -57,6 +58,7 @@ class TransactionType(StrEnum):
     INVEST = "invest"
     DIVEST = "divest"
     WAGER_RACE = "wager_race"
+    INVITE = "invite"
 
 
 class TransactionStatus(StrEnum):
@@ -80,6 +82,7 @@ class LedgerEntryType(StrEnum):
     INVEST = "invest"
     DIVEST = "divest"
     WAGER_RACE = "wager_race"
+    INVITE = "invite"
 
 
 class UserRole(StrEnum):
@@ -137,6 +140,7 @@ class GuildConfigSlot(StrEnum):
             GameType.TOWER,
             GameType.ROCKET,
             GameType.HILO,
+            GameType.VIDEOPOKER,
             GameType.BACCARAT,
         }:
             return cls.BLACKJACK_OUTCOMES

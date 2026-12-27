@@ -35,6 +35,7 @@ from casino.domain.records import (
     TransactionRecord,
     UserRecord,
 )
+from casino.domain.invite import InviteJoinRecord, InviteJoinStatus, InviteLinkRecord
 from casino.repositories.base import MongoRepository
 from casino.utils.clock import DateTimeNormalizer
 
@@ -206,6 +207,11 @@ class DocumentMapper:
             "hiloSuits": [int(suit) for suit in game.hilo_suits],
             "hiloGuesses": [str(guess) for guess in game.hilo_guesses],
             "hiloHit": game.hilo_hit,
+            "pokerDeck": [self._blackjack_card_to_document(card) for card in game.poker_deck],
+            "pokerCards": [self._blackjack_card_to_document(card) for card in game.poker_cards],
+            "pokerHeld": [bool(flag) for flag in game.poker_held],
+            "pokerNext": int(game.poker_next),
+            "pokerHand": game.poker_hand,
         }
 
     def game_from_document(self, document: dict[str, Any]) -> GameRecord:
@@ -328,6 +334,11 @@ class DocumentMapper:
             hilo_suits=[int(suit) for suit in (document.get("hiloSuits") or [])],
             hilo_guesses=[str(guess) for guess in (document.get("hiloGuesses") or [])],
             hilo_hit=int(document["hiloHit"]) if document.get("hiloHit") is not None else None,
+            poker_deck=self._blackjack_cards_from_document(document.get("pokerDeck")),
+            poker_cards=self._blackjack_cards_from_document(document.get("pokerCards")),
+            poker_held=[bool(flag) for flag in (document.get("pokerHeld") or [])],
+            poker_next=int(document.get("pokerNext") or 0),
+            poker_hand=str(document["pokerHand"]) if document.get("pokerHand") else None,
         )
 
     def _blackjack_card_to_document(self, card: BlackjackCard) -> dict[str, Any]:
@@ -927,3 +938,51 @@ class DocumentMapper:
         from casino.domain.wager_race import parse_prize_usd
 
         return parse_prize_usd(raw)
+
+    def invite_link_to_document(self, link: InviteLinkRecord) -> dict[str, Any]:
+        return {
+            "guildId": link.guild_id,
+            "userId": link.user_id,
+            "code": link.code,
+            "url": link.url,
+            "createdAt": link.created_at,
+        }
+
+    def invite_link_from_document(self, document: dict[str, Any]) -> InviteLinkRecord:
+        return InviteLinkRecord(
+            guild_id=document["guildId"],
+            user_id=document["userId"],
+            code=document["code"],
+            url=document["url"],
+            created_at=self._time.to_utc(document.get("createdAt")),
+        )
+
+    def invite_join_to_document(self, join: InviteJoinRecord) -> dict[str, Any]:
+        return {
+            "guildId": join.guild_id,
+            "inviteeId": join.invitee_id,
+            "inviterId": join.inviter_id,
+            "inviteCode": join.invite_code,
+            "status": join.status.value,
+            "joinedAt": join.joined_at,
+            "verifiedAt": join.verified_at,
+            "paidAt": join.paid_at,
+            "payoutLamports": int(join.payout_lamports),
+            "payoutUsd": MongoRepository.decimal_to_str(join.payout_usd),
+            "version": join.version,
+        }
+
+    def invite_join_from_document(self, document: dict[str, Any]) -> InviteJoinRecord:
+        return InviteJoinRecord(
+            guild_id=document["guildId"],
+            invitee_id=document["inviteeId"],
+            inviter_id=document["inviterId"],
+            invite_code=document["inviteCode"],
+            status=InviteJoinStatus(document.get("status", InviteJoinStatus.JOINED.value)),
+            joined_at=self._time.to_utc(document.get("joinedAt")),
+            verified_at=self._time.to_utc(document.get("verifiedAt")),
+            paid_at=self._time.to_utc(document.get("paidAt")),
+            payout_lamports=int(document.get("payoutLamports") or 0),
+            payout_usd=MongoRepository.str_to_decimal(document.get("payoutUsd")),
+            version=int(document.get("version", 0)),
+        )

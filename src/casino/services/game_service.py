@@ -51,6 +51,16 @@ from casino.domain.hilo import (
     hilo_payout_lamports,
     parse_hilo_guess,
 )
+from casino.domain.blackjack_ev import blackjack_mistake_lamports
+from casino.domain.videopoker import (
+    VIDEOPOKER_HAND_SIZE,
+    apply_videopoker_draw,
+    evaluate_videopoker_hand,
+    parse_videopoker_hold,
+    videopoker_payout_lamports,
+    videopoker_profit_lamports,
+)
+from casino.domain.videopoker_ev import videopoker_mistake_lamports
 from casino.domain.rocket import (
     ROCKET_STAGES,
     parse_rocket_difficulty,
@@ -157,6 +167,7 @@ class GameService:
             GameType.TOWER,
             GameType.ROCKET,
             GameType.HILO,
+            GameType.VIDEOPOKER,
         }
         if game_type in vs_house_types:
             await self._require_vs_house_bet_cap(bet)
@@ -189,6 +200,7 @@ class GameService:
             GameType.TOWER,
             GameType.ROCKET,
             GameType.HILO,
+            GameType.VIDEOPOKER,
         }:
             if target < 1 or target > 21:
                 raise GameError("First-to must be between 1 and 21.")
@@ -295,6 +307,8 @@ class GameService:
                     await self._start_rocket(game, bet, usd_price, session=uow.session)
                 if game_type is GameType.HILO:
                     await self._start_hilo(game, bet, usd_price, session=uow.session)
+                if game_type is GameType.VIDEOPOKER:
+                    await self._start_videopoker(game, bet, usd_price, session=uow.session)
                 replaced = await self._games.replace(game, session=uow.session)
                 if not replaced:
                     raise GameError("The game could not be stored.")
@@ -1113,6 +1127,7 @@ class GameService:
             or game.is_tower()
             or game.is_rocket()
             or game.is_hilo()
+            or game.is_videopoker()
         ):
             game.auto_flip_at = None
             return
@@ -1788,15 +1803,7 @@ class GameService:
             session=session,
         )
         await self._record_race_wager(game.creator_id, stake, game, session=session)
-        if not collected.is_zero() and player_won_any:
-            affiliate_ids = await self._affiliates.settle_game(
-                game,
-                collected_fee=collected,
-                price_usd=usd_price,
-                winners=[game.creator_id],
-                session=session,
-            )
-            game.ledger_ids.extend(affiliate_ids)
+        await self._settle_house_affiliate(game, stake, usd_price, session=session)
         game.status = GameStatus.COMPLETED
         game.house_fee_lamports = collected.lamports
         game.house_fee_usd = self._math.sol_to_fiat(collected, usd_price)
@@ -1966,6 +1973,7 @@ class GameService:
             session=session,
         )
         await self._record_race_wager(game.creator_id, bet, game, session=session)
+        await self._settle_house_affiliate(game, bet, usd_price, session=session)
         game.status = GameStatus.COMPLETED
         game.house_fee_lamports = 0
         game.house_fee_usd = Decimal("0")
@@ -2140,6 +2148,7 @@ class GameService:
             session=session,
         )
         await self._record_race_wager(game.creator_id, bet, game, session=session)
+        await self._settle_house_affiliate(game, bet, usd_price, session=session)
         game.status = GameStatus.COMPLETED
         game.house_fee_lamports = 0
         game.house_fee_usd = Decimal("0")
@@ -2278,6 +2287,7 @@ class GameService:
             session=session,
         )
         await self._record_race_wager(game.creator_id, bet, game, session=session)
+        await self._settle_house_affiliate(game, bet, usd_price, session=session)
         game.status = GameStatus.COMPLETED
         game.house_fee_lamports = 0
         game.house_fee_usd = Decimal("0")
@@ -2447,6 +2457,7 @@ class GameService:
             session=session,
         )
         await self._record_race_wager(game.creator_id, bet, game, session=session)
+        await self._settle_house_affiliate(game, bet, usd_price, session=session)
         game.status = GameStatus.COMPLETED
         game.house_fee_lamports = 0
         game.house_fee_usd = Decimal("0")
@@ -2621,6 +2632,7 @@ class GameService:
             session=session,
         )
         await self._record_race_wager(game.creator_id, bet, game, session=session)
+        await self._settle_house_affiliate(game, bet, usd_price, session=session)
         game.status = GameStatus.COMPLETED
         game.house_fee_lamports = 0
         game.house_fee_usd = Decimal("0")
@@ -2812,6 +2824,7 @@ class GameService:
             session=session,
         )
         await self._record_race_wager(game.creator_id, bet, game, session=session)
+        await self._settle_house_affiliate(game, bet, usd_price, session=session)
         game.status = GameStatus.COMPLETED
         game.house_fee_lamports = 0
         game.house_fee_usd = Decimal("0")
@@ -2829,6 +2842,191 @@ class GameService:
             hiloSteps=len(game.hilo_guesses),
             hiloHit=game.hilo_hit,
         )
+
+    async def videopoker_hold(self, game_id: str, player_id: str, index: int) -> GameRecord:
+        with LogContext.bind(userId=player_id, gameId=game_id):
+            async with self._uow.begin() as uow:
+                game = await self._require_active_videopoker(game_id, player_id, session=uow.session)
+                slot = parse_videopoker_hold(index)
+                if len(game.poker_held) != VIDEOPOKER_HAND_SIZE:
+                    game.poker_held = [False] * VIDEOPOKER_HAND_SIZE
+                game.poker_held[slot] = not game.poker_held[slot]
+                replaced = await self._games.replace(game, session=uow.session)
+                if not replaced:
+                    raise GameError("Video poker could not be updated due to a concurrent action.")
+            self._logger.info("videopoker_hold", index=slot, held=game.poker_held[slot])
+        return game
+
+    async def videopoker_draw(self, game_id: str, player_id: str) -> GameRecord:
+        quote = await self._prices.get_quote(allow_stale=True)
+        usd_price = quote.sol_price("USD")
+        with LogContext.bind(userId=player_id, gameId=game_id):
+            async with self._uow.begin() as uow:
+                game = await self._require_active_videopoker(game_id, player_id, session=uow.session)
+                if len(game.poker_cards) != VIDEOPOKER_HAND_SIZE:
+                    raise GameError("This video poker hand is missing cards.")
+                held = list(game.poker_held) if len(game.poker_held) == VIDEOPOKER_HAND_SIZE else [False] * VIDEOPOKER_HAND_SIZE
+                drawn, cursor = apply_videopoker_draw(game.poker_cards, held, game.poker_deck, game.poker_next)
+                hand = evaluate_videopoker_hand(drawn)
+                profit = SolAmount.from_lamports(
+                    videopoker_profit_lamports(game.bet_amount_lamports, hand)
+                )
+                if not profit.is_zero():
+                    try:
+                        _treasury, house_bet = await self._balances.debit_house_reserve(
+                            amount=profit,
+                            price_usd=usd_price,
+                            description=f"House video poker {game.game_id}",
+                            game_id=game.game_id,
+                            session=uow.session,
+                        )
+                    except InsufficientHouseReserveError as exc:
+                        raise GameError(
+                            "The house book does not have enough SOL for that payout."
+                        ) from exc
+                    game.ledger_ids.append(house_bet.entry_id)
+                    game.record_wager(
+                        HOUSE_USER_ID,
+                        game.wager_for(HOUSE_USER_ID).lamports + profit.lamports,
+                    )
+                game.poker_cards = drawn
+                game.poker_held = held
+                game.poker_next = cursor
+                game.poker_hand = hand
+                await self._complete_videopoker(game, usd_price, session=uow.session)
+                replaced = await self._games.replace(game, session=uow.session)
+                if not replaced:
+                    raise GameError("Video poker could not be updated due to a concurrent action.")
+            self._logger.info("videopoker_draw", hand=game.poker_hand, status=game.status.value)
+        return game
+
+    async def _require_active_videopoker(self, game_id: str, player_id: str, *, session) -> GameRecord:
+        game = await self._games.find_by_id(game_id, session=session)
+        if game is None:
+            raise NotFoundError("That game was not found.")
+        if not game.is_videopoker() or game.status is not GameStatus.ACTIVE:
+            raise GameError("This video poker hand is not in play.")
+        if player_id != game.creator_id:
+            raise GameError("Only the player can play this hand.")
+        return game
+
+    async def _start_videopoker(self, game: GameRecord, bet: SolAmount, usd_price: Decimal, *, session) -> None:
+        if not game.server_seed:
+            raise GameError("This game is missing its server seed.")
+        fair = self._rng.resolve_videopoker(game.server_seed, game.client_seed, game.nonce)
+        if len(fair.deck) != 52:
+            raise GameError("This video poker deck is incomplete.")
+        game.house_seat_ids = [HOUSE_USER_ID]
+        game.record_wager(HOUSE_USER_ID, 0)
+        game.poker_deck = list(fair.deck)
+        game.poker_cards = list(fair.deck[:VIDEOPOKER_HAND_SIZE])
+        game.poker_held = [False] * VIDEOPOKER_HAND_SIZE
+        game.poker_next = VIDEOPOKER_HAND_SIZE
+        game.poker_hand = None
+        game.ready_ids = [game.creator_id]
+        game.status = GameStatus.ACTIVE
+        game.auto_flip_at = None
+
+    async def _complete_videopoker(self, game: GameRecord, usd_price: Decimal, *, session) -> None:
+        bet = SolAmount.from_lamports(game.bet_amount_lamports)
+        reserved = SolAmount.from_lamports(int(game.player_wager_lamports.get(HOUSE_USER_ID, 0)))
+        payout = SolAmount.from_lamports(videopoker_payout_lamports(bet.lamports, game.poker_hand))
+        leftover = SolAmount.from_lamports(max(reserved.lamports + bet.lamports - payout.lamports, 0))
+        if not leftover.is_zero():
+            _treasury, take = await self._balances.credit_house_reserve(
+                amount=leftover,
+                entry_type=LedgerEntryType.WIN,
+                transaction_type=TransactionType.WIN,
+                price_usd=usd_price,
+                description=f"Video poker house {game.game_id}",
+                game_id=game.game_id,
+                session=session,
+            )
+            game.ledger_ids.append(take.entry_id)
+        if not payout.is_zero():
+            win = await self._balances.credit(
+                user_id=game.creator_id,
+                amount=payout,
+                entry_type=LedgerEntryType.WIN,
+                transaction_type=TransactionType.WIN,
+                price_usd=usd_price,
+                description=f"Video poker win {game.game_id}",
+                game_id=game.game_id,
+                won=payout,
+                session=session,
+            )
+            game.ledger_ids.append(win.ledger_entry.entry_id)
+            game.winner_ids = [game.creator_id]
+        else:
+            game.winner_ids = [HOUSE_USER_ID]
+        game.winner_id = game.winner_ids[0]
+        now = self._clock.now()
+        await self._assign_game_number(game, session=session)
+        bet_usd = game.stake_usd() if game.bet_amount_usd > 0 else self._math.sol_to_fiat(bet, usd_price)
+        payout_usd = self._math.sol_to_fiat(payout, usd_price)
+        won = not payout.is_zero()
+        await self._users.apply_game_stats(
+            game.creator_id,
+            wagered=bet,
+            wagered_usd=bet_usd,
+            max_bet_usd=bet_usd,
+            fees_paid=SolAmount.zero(),
+            won=won,
+            won_usd=payout_usd if won else Decimal("0"),
+            now=now,
+            session=session,
+        )
+        await self._record_race_wager(game.creator_id, bet, game, session=session)
+        await self._settle_house_affiliate(game, bet, usd_price, session=session)
+        game.status = GameStatus.COMPLETED
+        game.house_fee_lamports = 0
+        game.house_fee_usd = Decimal("0")
+        game.winner_payout_lamports = payout.lamports
+        game.per_winner_payout_lamports = payout.lamports
+        game.resolved_at = now
+        game.expires_at = None
+        game.auto_flip_at = None
+        self._logger.info(
+            "game_resolved",
+            winnerIds=game.winner_ids,
+            houseFeeLamports=0,
+            payoutLamports=payout.lamports,
+            gameType=game.game_type.value,
+            pokerHand=game.poker_hand,
+        )
+
+    async def _settle_house_affiliate(
+        self,
+        game: GameRecord,
+        wager: SolAmount,
+        usd_price: Decimal,
+        *,
+        session,
+    ) -> None:
+        if not game.is_vs_house():
+            return
+        ledger_ids = await self._affiliates.settle_house_wager(
+            player_id=game.creator_id,
+            wager=wager,
+            game_type=game.game_type,
+            price_usd=usd_price,
+            game_id=game.game_id,
+            baccarat_side=game.baccarat_side,
+            mistake_lamports=self._house_mistake_lamports(game),
+            session=session,
+        )
+        game.ledger_ids.extend(ledger_ids)
+
+    def _house_mistake_lamports(self, game: GameRecord) -> int:
+        if game.is_blackjack():
+            return blackjack_mistake_lamports(game.blackjack_player_hands, game.blackjack_dealer_cards)
+        if game.is_videopoker() and len(game.poker_deck) >= VIDEOPOKER_HAND_SIZE:
+            return videopoker_mistake_lamports(
+                game.poker_deck[:VIDEOPOKER_HAND_SIZE],
+                game.poker_held,
+                game.bet_amount_lamports,
+            )
+        return 0
 
     async def _record_race_wager(self, user_id: str, amount: SolAmount, game: GameRecord, *, session) -> None:
         if self._wager_races is None or not game.guild_id:

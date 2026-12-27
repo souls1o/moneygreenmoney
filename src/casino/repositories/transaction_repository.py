@@ -78,6 +78,17 @@ class TransactionRepository(MongoRepository):
         documents = await self.collection.find(query).to_list(None)
         return [self._mapper.transaction_from_document(document) for document in documents]
 
+    async def list_affiliate_payouts_since(self, since: datetime | None = None) -> list[TransactionRecord]:
+        query: dict[str, object] = {
+            "type": TransactionType.AFFILIATE.value,
+            "status": TransactionStatus.CONFIRMED.value,
+            "userId": {"$nin": [None, HOUSE_USER_ID]},
+        }
+        if since is not None:
+            query["createdAt"] = {"$gte": since}
+        documents = await self.collection.find(query).to_list(None)
+        return [self._mapper.transaction_from_document(document) for document in documents]
+
     async def attach_signature(
         self,
         transaction_id: str,

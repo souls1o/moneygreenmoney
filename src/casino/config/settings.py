@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     min_rain_usd: str = "50"
     min_invest_usd: str = "1"
     max_invest_usd: str = "100000"
+    invite_reward_usd: str = "0.20"
     min_rain_seconds: int = Field(default=10, ge=1)
     max_rain_seconds: int = Field(default=604_800, ge=10)
     max_call_bot_usd: str = "1000"
