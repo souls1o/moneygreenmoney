@@ -52,6 +52,19 @@ class InviteStats:
     invite_url: str | None = None
 
 
+def invite_use_deltas(before_uses: dict[str, int], after_uses: dict[str, int]) -> list[str]:
+    """Invite codes whose uses rose, plus one-use codes that disappeared after a join."""
+    increased = [
+        code
+        for code, uses in after_uses.items()
+        if int(uses) > int(before_uses.get(code, 0))
+    ]
+    for code in before_uses:
+        if code not in after_uses and code not in increased:
+            increased.append(code)
+    return increased
+
+
 def match_offline_invite_joins(
     *,
     before_uses: dict[str, int],

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -10,11 +11,15 @@ from discord.ext import commands
 from casino.container import AppContainer
 from casino.discord_bot.presentation.embeds import EmbedFactory
 from casino.discord_bot.presentation.interactions import ack, send_panel
-from casino.domain.invite import match_offline_invite_joins
+from casino.domain.invite import invite_use_deltas, match_offline_invite_joins
 from casino.errors import InviteError
 from casino.logging.logger import LogContext, get_logger
 
 SNAPSHOT_OVERLAP = timedelta(minutes=2)
+INVITE_USE_RETRIES = 4
+INVITE_USE_RETRY_SECONDS = 0.6
+INVITE_SETTLE_SECONDS = 20
+DELETED_INVITE_TTL = timedelta(seconds=20)
 
 
 class InvitesCog(commands.Cog):
@@ -26,6 +31,19 @@ class InvitesCog(commands.Cog):
         self._uses: dict[int, dict[str, int]] = {}
         self._inviters: dict[int, dict[str, str | None]] = {}
         self._vanity_uses: dict[int, int] = {}
+        self._deleted_invites: dict[int, dict[str, tuple[datetime, int, str | None]]] = {}
+        self._locks: dict[int, asyncio.Lock] = {}
+        self._ready: set[int] = set()
+        self._queued_joins: dict[int, list[discord.Member]] = {}
+        self._settle_task: asyncio.Task[None] | None = None
+
+    async def cog_load(self) -> None:
+        self._settle_task = asyncio.create_task(self._settle_loop(), name="invite-settle")
+
+    async def cog_unload(self) -> None:
+        if self._settle_task is not None:
+            self._settle_task.cancel()
+            self._settle_task = None
 
     @app_commands.command(name="invites", description="Show your valid invites and invite payouts")
     @app_commands.allowed_installs(guilds=True, users=False)
@@ -51,39 +69,107 @@ class InvitesCog(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self) -> None:
         for guild in self.bot.guilds:
+            self._ready.discard(guild.id)
             try:
                 await self._resume_guild(guild)
             except Exception:
                 self._logger.exception("invite_resume_failed", guildId=str(guild.id))
+                try:
+                    await self._refresh_invites(guild)
+                    await self._persist_snapshot(guild)
+                except Exception:
+                    self._logger.exception("invite_resume_refresh_failed", guildId=str(guild.id))
+                self._ready.add(guild.id)
+                await self._drain_queued_joins(guild)
 
     @commands.Cog.listener()
     async def on_invite_create(self, invite: discord.Invite) -> None:
         if invite.guild is None:
             return
-        guild_id = invite.guild.id
-        uses = self._uses.setdefault(guild_id, {})
-        inviters = self._inviters.setdefault(guild_id, {})
-        uses[invite.code] = int(invite.uses or 0)
-        inviters[invite.code] = str(invite.inviter.id) if invite.inviter is not None else None
-        await self._persist_snapshot(invite.guild)
+        async with self._guild_lock(invite.guild.id):
+            await self._ensure_cache(invite.guild)
+            guild_id = invite.guild.id
+            uses = self._uses.setdefault(guild_id, {})
+            inviters = self._inviters.setdefault(guild_id, {})
+            uses[invite.code] = int(invite.uses or 0)
+            inviters[invite.code] = str(invite.inviter.id) if invite.inviter is not None else None
+            await self._persist_snapshot(invite.guild)
 
     @commands.Cog.listener()
     async def on_invite_delete(self, invite: discord.Invite) -> None:
         if invite.guild is None:
             return
-        guild_id = invite.guild.id
-        self._uses.get(guild_id, {}).pop(invite.code, None)
-        self._inviters.get(guild_id, {}).pop(invite.code, None)
-        await self._persist_snapshot(invite.guild)
+        async with self._guild_lock(invite.guild.id):
+            await self._ensure_cache(invite.guild)
+            guild_id = invite.guild.id
+            uses = int(self._uses.get(guild_id, {}).get(invite.code, invite.uses or 0))
+            inviter_id = self._inviters.get(guild_id, {}).get(invite.code)
+            if inviter_id is None and invite.inviter is not None:
+                inviter_id = str(invite.inviter.id)
+            self._uses.get(guild_id, {}).pop(invite.code, None)
+            self._inviters.get(guild_id, {}).pop(invite.code, None)
+            deleted = self._deleted_invites.setdefault(guild_id, {})
+            deleted[invite.code] = (datetime.now(UTC), uses, inviter_id)
+            await self._persist_snapshot(invite.guild)
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
         if member.bot:
             return
         guild = member.guild
+        async with self._guild_lock(guild.id):
+            if guild.id not in self._ready:
+                queued = self._queued_joins.setdefault(guild.id, [])
+                if all(existing.id != member.id for existing in queued):
+                    queued.append(member)
+                return
+            await self._handle_join(member)
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
+        if after.bot:
+            return
+        if not await self._has_member_role(after):
+            return
+        await self._container.invites.on_verified(str(after.guild.id), str(after.id))
+
+    async def _resume_guild(self, guild: discord.Guild) -> None:
+        async with self._guild_lock(guild.id):
+            stored = await self._load_snapshot(guild.id)
+            if stored is not None and guild.id not in self._uses:
+                self._apply_snapshot(guild.id, stored)
+            queued = list(self._queued_joins.get(guild.id, []))
+            await self._refresh_invites(guild)
+            if stored is not None:
+                await self._backfill_offline_joins(guild, stored, extra_members=queued)
+            await self._persist_snapshot(guild)
+            await self._settle_verified(guild)
+            await self._container.invites.retry_unpaid(str(guild.id))
+            self._ready.add(guild.id)
+        await self._drain_queued_joins(guild)
+
+    async def _drain_queued_joins(self, guild: discord.Guild) -> None:
+        async with self._guild_lock(guild.id):
+            queued = self._queued_joins.pop(guild.id, [])
+        for member in queued:
+            existing = await self._container.invites.find_join(str(guild.id), str(member.id))
+            if existing is None:
+                async with self._guild_lock(guild.id):
+                    await self._handle_join(member)
+                continue
+            if await self._member_has_role(guild, member.id):
+                await self._container.invites.on_verified(str(guild.id), str(member.id))
+
+    async def _handle_join(self, member: discord.Member) -> None:
+        guild = member.guild
         used = await self._used_invite(guild)
         if used is None:
             await self._persist_snapshot(guild)
+            self._logger.warning(
+                "invite_join_unmatched",
+                guildId=str(guild.id),
+                inviteeId=str(member.id),
+            )
             return
         code, inviter_id = used
         bot_user_id = str(self.bot.user.id) if self.bot.user is not None else None
@@ -97,27 +183,15 @@ class InvitesCog(commands.Cog):
         await self._persist_snapshot(guild)
         if join is None:
             return
-        if await self._has_member_role(member):
+        if await self._member_has_role(guild, member.id):
             await self._container.invites.on_verified(str(guild.id), str(member.id))
 
-    @commands.Cog.listener()
-    async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
-        if after.bot:
-            return
-        if not await self._role_just_added(before, after):
-            return
-        await self._container.invites.on_verified(str(after.guild.id), str(after.id))
-
-    async def _resume_guild(self, guild: discord.Guild) -> None:
-        stored = await self._load_snapshot(guild.id)
-        await self._refresh_invites(guild)
-        if stored is not None:
-            await self._backfill_offline_joins(guild, stored)
-        await self._persist_snapshot(guild)
-        await self._settle_verified(guild)
-        await self._container.invites.retry_unpaid(str(guild.id))
-
-    async def _backfill_offline_joins(self, guild: discord.Guild, stored: dict) -> None:
+    async def _backfill_offline_joins(
+        self,
+        guild: discord.Guild,
+        stored: dict,
+        extra_members: list[discord.Member] | None = None,
+    ) -> None:
         before_uses = {str(code): int(uses) for code, uses in dict(stored.get("uses") or {}).items()}
         inviters = {
             str(code): (str(inviter) if inviter else None)
@@ -130,6 +204,13 @@ class InvitesCog(commands.Cog):
         if saved_at is None:
             return
         members = await self._recent_members(guild, saved_at)
+        if extra_members:
+            seen = {member.id for member in members}
+            for member in extra_members:
+                if member.bot or member.id in seen:
+                    continue
+                members.append(member)
+                seen.add(member.id)
         unmatched: list[str] = []
         for member in members:
             existing = await self._container.invites.find_join(str(guild.id), str(member.id))
@@ -197,92 +278,186 @@ class InvitesCog(commands.Cog):
         await self._refresh_vanity(guild)
 
     async def _snapshot_invites(self, guild: discord.Guild) -> dict[str, int]:
+        fetched = await self._fetch_invites(guild)
+        if fetched is None:
+            return dict(self._uses.get(guild.id, {}))
+        uses, inviters = fetched
+        self._uses[guild.id] = uses
+        self._inviters[guild.id] = inviters
+        return dict(uses)
+
+    async def _fetch_invites(
+        self, guild: discord.Guild
+    ) -> tuple[dict[str, int], dict[str, str | None]] | None:
         try:
             invites = await guild.invites()
         except discord.Forbidden:
             self._logger.warning("invite_list_forbidden", guildId=str(guild.id))
-            return dict(self._uses.get(guild.id, {}))
+            return None
         except discord.HTTPException:
             self._logger.exception("invite_list_failed", guildId=str(guild.id))
-            return dict(self._uses.get(guild.id, {}))
-        self._uses[guild.id] = {invite.code: int(invite.uses or 0) for invite in invites}
-        self._inviters[guild.id] = {
+            return None
+        uses = {invite.code: int(invite.uses or 0) for invite in invites}
+        inviters = {
             invite.code: str(invite.inviter.id) if invite.inviter is not None else None
             for invite in invites
         }
-        return dict(self._uses[guild.id])
+        return uses, inviters
 
     async def _refresh_vanity(self, guild: discord.Guild) -> None:
+        self._vanity_uses[guild.id] = await self._fetch_vanity_uses(guild)
+
+    async def _fetch_vanity_uses(self, guild: discord.Guild) -> int:
         if "VANITY_URL" not in guild.features:
-            self._vanity_uses[guild.id] = 0
-            return
+            return 0
         try:
             vanity = await guild.vanity_invite()
         except (discord.Forbidden, discord.HTTPException):
+            self._logger.warning("vanity_invite_read_failed", guildId=str(guild.id))
+            return int(self._vanity_uses.get(guild.id, 0))
+        return int(vanity.uses or 0) if vanity is not None else 0
+
+    async def _ensure_cache(self, guild: discord.Guild) -> None:
+        if guild.id in self._uses:
             return
-        self._vanity_uses[guild.id] = int(vanity.uses or 0) if vanity is not None else 0
+        stored = await self._load_snapshot(guild.id)
+        if stored is not None:
+            self._apply_snapshot(guild.id, stored)
+            return
+        await self._refresh_invites(guild)
+
+    def _apply_snapshot(self, guild_id: int, stored: dict) -> None:
+        self._uses[guild_id] = {
+            str(code): int(uses) for code, uses in dict(stored.get("uses") or {}).items()
+        }
+        self._inviters[guild_id] = {
+            str(code): (str(inviter) if inviter else None)
+            for code, inviter in dict(stored.get("inviters") or {}).items()
+        }
+        self._vanity_uses[guild_id] = int(stored.get("vanity") or 0)
 
     async def _used_invite(self, guild: discord.Guild) -> tuple[str, str | None] | None:
+        await self._ensure_cache(guild)
         before = dict(self._uses.get(guild.id, {}))
         inviters_before = dict(self._inviters.get(guild.id, {}))
         vanity_before = self._vanity_uses.get(guild.id, 0)
-        after = await self._snapshot_invites(guild)
-        increased = [code for code, uses in after.items() if uses > before.get(code, 0)]
-        for code in before:
-            if code not in after:
-                increased.append(code)
-        vanity_increased = False
-        if "VANITY_URL" in guild.features:
-            try:
-                vanity = await guild.vanity_invite()
-                vanity_uses = int(vanity.uses or 0) if vanity is not None else 0
-                vanity_increased = vanity_uses > vanity_before
-                self._vanity_uses[guild.id] = vanity_uses
-            except (discord.Forbidden, discord.HTTPException):
-                self._logger.warning("vanity_invite_read_failed", guildId=str(guild.id))
-        if len(increased) == 1:
-            code = increased[0]
-            inviter_id = self._inviters.get(guild.id, {}).get(code) or inviters_before.get(code)
-            return code, inviter_id
-        if len(increased) > 1:
-            self._logger.warning("invite_join_ambiguous", guildId=str(guild.id), codes=increased)
-            return None
-        if vanity_increased:
-            return None
+        last_uses = before
+        last_inviters = inviters_before
+        last_vanity = vanity_before
+        for attempt in range(INVITE_USE_RETRIES):
+            fetched = await self._fetch_invites(guild)
+            if fetched is None:
+                return None
+            after, inviters = fetched
+            vanity_uses = await self._fetch_vanity_uses(guild)
+            last_uses, last_inviters, last_vanity = after, inviters, vanity_uses
+            increased = invite_use_deltas(before, after)
+            if len(increased) == 1:
+                self._commit_invite_state(guild.id, after, inviters, vanity_uses)
+                code = increased[0]
+                inviter_id = inviters.get(code) or inviters_before.get(code)
+                return code, inviter_id
+            if len(increased) > 1:
+                self._logger.warning("invite_join_ambiguous", guildId=str(guild.id), codes=increased)
+                self._commit_invite_state(guild.id, after, inviters, vanity_uses)
+                return None
+            if vanity_uses > vanity_before:
+                self._commit_invite_state(guild.id, after, inviters, vanity_uses)
+                return None
+            if attempt + 1 < INVITE_USE_RETRIES:
+                await asyncio.sleep(INVITE_USE_RETRY_SECONDS)
+        deleted_code = self._recent_deleted_invite(guild.id, last_uses)
+        if deleted_code is not None and last_vanity <= vanity_before:
+            self._commit_invite_state(guild.id, last_uses, last_inviters, last_vanity)
+            deleted_meta = self._deleted_invites.get(guild.id, {}).get(deleted_code)
+            inviter_id = (
+                last_inviters.get(deleted_code)
+                or inviters_before.get(deleted_code)
+                or (deleted_meta[2] if deleted_meta is not None else None)
+            )
+            self._deleted_invites.get(guild.id, {}).pop(deleted_code, None)
+            return deleted_code, inviter_id
+        self._commit_invite_state(guild.id, last_uses, last_inviters, last_vanity)
         return None
+
+    def _recent_deleted_invite(self, guild_id: int, after_uses: dict[str, int]) -> str | None:
+        now = datetime.now(UTC)
+        recent = self._deleted_invites.get(guild_id, {})
+        alive: dict[str, tuple[datetime, int, str | None]] = {}
+        candidates: list[str] = []
+        for code, payload in recent.items():
+            deleted_at, _uses, _inviter = payload
+            if now - deleted_at > DELETED_INVITE_TTL:
+                continue
+            alive[code] = payload
+            if code not in after_uses:
+                candidates.append(code)
+        self._deleted_invites[guild_id] = alive
+        if len(candidates) == 1:
+            return candidates[0]
+        return None
+
+    def _commit_invite_state(
+        self,
+        guild_id: int,
+        uses: dict[str, int],
+        inviters: dict[str, str | None],
+        vanity_uses: int,
+    ) -> None:
+        self._uses[guild_id] = dict(uses)
+        self._inviters[guild_id] = dict(inviters)
+        self._vanity_uses[guild_id] = int(vanity_uses)
 
     async def _has_member_role(self, member: discord.Member) -> bool:
         config = await self._container.guild_configs.get(str(member.guild.id))
         if not config.member_role_id:
             return False
-        role = member.guild.get_role(int(config.member_role_id))
-        return role is not None and role in member.roles
-
-    async def _role_just_added(self, before: discord.Member, after: discord.Member) -> bool:
-        config = await self._container.guild_configs.get(str(after.guild.id))
-        if not config.member_role_id:
-            return False
         role_id = int(config.member_role_id)
-        before_ids = {role.id for role in before.roles}
-        after_ids = {role.id for role in after.roles}
-        return role_id in after_ids and role_id not in before_ids
+        return any(role.id == role_id for role in member.roles)
+
+    async def _member_has_role(self, guild: discord.Guild, member_id: int) -> bool:
+        member = await self._resolve_member(guild, member_id)
+        if member is None:
+            return False
+        return await self._has_member_role(member)
+
+    async def _resolve_member(self, guild: discord.Guild, member_id: int) -> discord.Member | None:
+        try:
+            return await guild.fetch_member(member_id)
+        except (discord.NotFound, discord.HTTPException):
+            return guild.get_member(member_id)
 
     async def _settle_verified(self, guild: discord.Guild) -> None:
         config = await self._container.guild_configs.get(str(guild.id))
         if not config.member_role_id:
             return
-        role = guild.get_role(int(config.member_role_id))
-        if role is None:
-            return
+        role_id = int(config.member_role_id)
         for join in await self._container.invites.pending_joins(str(guild.id)):
-            member = guild.get_member(int(join.invitee_id))
+            member = await self._resolve_member(guild, int(join.invitee_id))
             if member is None:
-                try:
-                    member = await guild.fetch_member(int(join.invitee_id))
-                except (discord.NotFound, discord.HTTPException):
-                    continue
-            if role in member.roles:
+                continue
+            if any(role.id == role_id for role in member.roles):
                 await self._container.invites.on_verified(str(guild.id), join.invitee_id)
+
+    async def _settle_loop(self) -> None:
+        await self.bot.wait_until_ready()
+        while not self.bot.is_closed():
+            try:
+                for guild in list(self.bot.guilds):
+                    await self._settle_verified(guild)
+                    await self._container.invites.retry_unpaid(str(guild.id))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._logger.exception("invite_settle_tick_failed")
+            await asyncio.sleep(INVITE_SETTLE_SECONDS)
+
+    def _guild_lock(self, guild_id: int) -> asyncio.Lock:
+        lock = self._locks.get(guild_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[guild_id] = lock
+        return lock
 
     def _snapshot_key(self, guild_id: int) -> str:
         return f"invite_snapshot:{guild_id}"

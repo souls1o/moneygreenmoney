@@ -11,6 +11,7 @@ from casino.domain.invite import (
     InviteJoinStatus,
     InviteLinkRecord,
     InviteStats,
+    invite_use_deltas,
     match_offline_invite_joins,
 )
 from casino.discord_bot.presentation.embeds import EmbedFactory
@@ -319,6 +320,12 @@ def test_invites_panel_shows_reward_count_and_payout() -> None:
     assert "Unverified" in text
     assert "<@99>" in text
     panel.stop()
+
+
+def test_invite_use_deltas_detects_increment_and_deleted_code() -> None:
+    assert invite_use_deltas({"abc": 1, "xyz": 0}, {"abc": 2, "xyz": 0}) == ["abc"]
+    assert invite_use_deltas({"once": 0, "keep": 4}, {"keep": 4}) == ["once"]
+    assert invite_use_deltas({"abc": 1}, {"abc": 1}) == []
 
 
 def test_offline_invite_match_assigns_one_inviter() -> None:

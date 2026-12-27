@@ -119,8 +119,8 @@ class AdminCog(commands.Cog):
         )
 
     @admin.command(name="remove-weekly", description="Remove a player from the current weekly race leaderboard")
-    @app_commands.describe(member="Player to remove from this week's race")
-    async def remove_weekly(self, interaction: discord.Interaction, member: discord.Member) -> None:
+    @app_commands.describe(member="Player to remove from this week's race. Works even if they left the server.")
+    async def remove_weekly(self, interaction: discord.Interaction, member: discord.User) -> None:
         await ack(interaction)
         await self._guard(interaction)
         if interaction.guild_id is None:
