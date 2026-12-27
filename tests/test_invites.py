@@ -6,6 +6,7 @@ from decimal import Decimal
 
 import pytest
 
+from casino.errors import InviteError
 from casino.domain.invite import (
     InviteJoinRecord,
     InviteJoinStatus,
@@ -13,6 +14,7 @@ from casino.domain.invite import (
     InviteStats,
     invite_use_deltas,
     match_offline_invite_joins,
+    parse_discord_ids,
 )
 from casino.discord_bot.presentation.embeds import EmbedFactory
 from casino.services.balance_service import BalanceService
@@ -322,6 +324,15 @@ def test_invites_panel_shows_reward_count_and_payout() -> None:
     panel.stop()
 
 
+def test_parse_discord_ids_reads_mentions_and_raw_ids() -> None:
+    assert parse_discord_ids("<@111111111111111111> <@!222222222222222222> 333333333333333333") == [
+        "111111111111111111",
+        "222222222222222222",
+        "333333333333333333",
+    ]
+    assert parse_discord_ids("<@111111111111111111> 111111111111111111") == ["111111111111111111"]
+
+
 def test_invite_use_deltas_detects_increment_and_deleted_code() -> None:
     assert invite_use_deltas({"abc": 1, "xyz": 0}, {"abc": 2, "xyz": 0}) == ["abc"]
     assert invite_use_deltas({"once": 0, "keep": 4}, {"keep": 4}) == ["once"]
@@ -370,3 +381,59 @@ async def test_offline_verified_join_pays_after_record() -> None:
     found = await harness.service.find_join("1", "invitee")
     assert found is not None
     assert found.is_paid()
+
+
+@pytest.mark.asyncio
+async def test_repair_invite_records_and_pays_verified_missing_join() -> None:
+    harness = InviteHarness()
+    paid = await harness.service.repair_invite("1", "inviter", "invitee", verified=True)
+    assert paid.is_paid()
+    assert paid.inviter_id == "inviter"
+    stats = await harness.service.stats("1", "inviter")
+    assert stats.valid_invites == 1
+    inviter = await harness.users_repo.find_by_discord_id("inviter")
+    assert inviter is not None
+    assert inviter.sol_balance_lamports == paid.payout_lamports
+
+
+@pytest.mark.asyncio
+async def test_repair_invite_waits_when_invitee_is_unverified() -> None:
+    harness = InviteHarness()
+    join = await harness.service.repair_invite("1", "inviter", "invitee", verified=False)
+    assert join.is_paid() is False
+    stats = await harness.service.stats("1", "inviter")
+    assert stats.valid_invites == 0
+    assert stats.pending_invites == 1
+
+
+@pytest.mark.asyncio
+async def test_repair_invite_is_idempotent_when_already_paid() -> None:
+    harness = InviteHarness()
+    first = await harness.service.repair_invite("1", "inviter", "invitee", verified=True)
+    second = await harness.service.repair_invite("1", "inviter", "invitee", verified=True)
+    assert first.payout_lamports == second.payout_lamports
+    inviter = await harness.users_repo.find_by_discord_id("inviter")
+    assert inviter is not None
+    assert inviter.sol_balance_lamports == first.payout_lamports
+
+
+@pytest.mark.asyncio
+async def test_repair_invite_rejects_invitee_paid_to_someone_else() -> None:
+    harness = InviteHarness()
+    await harness.service.repair_invite("1", "other", "invitee", verified=True)
+    with pytest.raises(InviteError):
+        await harness.service.repair_invite("1", "inviter", "invitee", verified=True)
+
+
+@pytest.mark.asyncio
+async def test_repair_invite_moves_unpaid_join_to_the_correct_inviter() -> None:
+    harness = InviteHarness()
+    await harness.service.record_join("1", "invitee", "wrong-code", "other")
+    paid = await harness.service.repair_invite("1", "inviter", "invitee", verified=True)
+    assert paid.is_paid()
+    assert paid.inviter_id == "inviter"
+    other = await harness.service.stats("1", "other")
+    owner = await harness.service.stats("1", "inviter")
+    assert other.valid_invites == 0
+    assert other.pending_invites == 0
+    assert owner.valid_invites == 1

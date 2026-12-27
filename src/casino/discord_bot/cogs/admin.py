@@ -10,7 +10,9 @@ from casino.discord_bot.presentation.config_view import build_admin_config
 from casino.discord_bot.presentation.embeds import EmbedFactory
 from casino.discord_bot.presentation.interactions import ack, send_panel
 from casino.domain.enums import GameType, GuildConfigSlot, UserRole
+from casino.domain.invite import parse_discord_ids
 from casino.domain.records import UserRecord
+from casino.errors import InviteError
 from casino.logging.logger import LogContext, get_logger
 from casino.utils.money import SolAmount
 
@@ -142,6 +144,91 @@ class AdminCog(commands.Cog):
                     f"{member.mention} is off this week's leaderboard. Their later wagers will not count until the next race.",
                 ),
             )
+
+    @admin.command(
+        name="fix-invites",
+        description="Credit missed invites for one inviter from Discord's joined-by list",
+    )
+    @app_commands.describe(
+        inviter="Player whose invites should be repaired",
+        members="Paste every member Discord shows as joined by this inviter. Mentions or IDs both work.",
+    )
+    async def fix_invites(
+        self,
+        interaction: discord.Interaction,
+        inviter: discord.User,
+        members: str,
+    ) -> None:
+        await ack(interaction)
+        await self._guard(interaction)
+        if interaction.guild is None:
+            await send_panel(interaction, self._embeds.error("Use this command in a server."))
+            return
+        invitee_ids = parse_discord_ids(members)
+        if not invitee_ids:
+            await send_panel(
+                interaction,
+                self._embeds.error("Paste the member mentions or IDs Discord shows for this inviter."),
+            )
+            return
+        with LogContext.bind(userId=str(inviter.id), guildId=str(interaction.guild.id)):
+            credited: list[str] = []
+            already: list[str] = []
+            waiting: list[str] = []
+            skipped: list[str] = []
+            for invitee_id in invitee_ids:
+                if invitee_id == str(inviter.id):
+                    continue
+                existing = await self._container.invites.find_join(str(interaction.guild.id), invitee_id)
+                if existing is not None and existing.is_paid() and existing.inviter_id == str(inviter.id):
+                    already.append(invitee_id)
+                    continue
+                verified = await self._invitee_has_member_role(interaction.guild, int(invitee_id))
+                try:
+                    join = await self._container.invites.repair_invite(
+                        str(interaction.guild.id),
+                        str(inviter.id),
+                        invitee_id,
+                        verified=verified,
+                    )
+                except InviteError:
+                    skipped.append(invitee_id)
+                    continue
+                if join.is_paid() and (existing is None or not existing.is_paid()):
+                    credited.append(invitee_id)
+                elif join.is_paid():
+                    already.append(invitee_id)
+                else:
+                    waiting.append(invitee_id)
+            stats = await self._container.invites.stats(str(interaction.guild.id), str(inviter.id))
+            lines = [
+                f"{inviter.mention} now has **{stats.valid_invites}** valid invites.",
+                f"Newly credited: {self._mention_ids(credited)}",
+                f"Already counted: {self._mention_ids(already)}",
+            ]
+            if waiting:
+                lines.append(f"Waiting on Member role: {self._mention_ids(waiting)}")
+            if skipped:
+                lines.append(f"Skipped, already credited to someone else: {self._mention_ids(skipped)}")
+            await send_panel(interaction, self._embeds.success("Invites repaired", "\n".join(lines)))
+
+    def _mention_ids(self, user_ids: list[str]) -> str:
+        if not user_ids:
+            return "none"
+        return " ".join(f"<@{user_id}>" for user_id in user_ids)
+
+    async def _invitee_has_member_role(self, guild: discord.Guild, invitee_id: int) -> bool:
+        config = await self._container.guild_configs.get(str(guild.id))
+        if not config.member_role_id:
+            return False
+        member = guild.get_member(invitee_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(invitee_id)
+            except (discord.NotFound, discord.HTTPException):
+                return False
+        role_id = int(config.member_role_id)
+        return any(role.id == role_id for role in member.roles)
 
     @admin.command(name="house", description="Show house treasury")
     async def house(self, interaction: discord.Interaction) -> None:

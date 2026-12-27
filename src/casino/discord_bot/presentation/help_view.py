@@ -158,6 +158,7 @@ def _help_body(embeds: EmbedFactory, category: str, *, admin: bool) -> tuple[str
                 "`/admin cancel` — force-cancel an open coinflip.\n"
                 "`/admin expire` — auto-flip full tables that have waited an hour.\n"
                 "`/admin remove-weekly <member>` — remove a player from the current weekly race leaderboard.\n"
+                "`/admin fix-invites <inviter> <members>` — paste everyone Discord shows as joined by that inviter. Missing verified invites are credited.\n"
                 "`/admin house` — show house treasury.\n"
                 "`/admin fund-house` — add SOL to house reserves.\n"
                 "`/admin config` — set lobby, outcomes, roles, PF, and alert channels.\n"

@@ -137,6 +137,57 @@ class InviteService:
         )
         return join
 
+    async def repair_invite(
+        self,
+        guild_id: str,
+        inviter_id: str,
+        invitee_id: str,
+        *,
+        verified: bool,
+    ) -> InviteJoinRecord:
+        if is_house_seat(inviter_id) or is_house_seat(invitee_id):
+            raise InviteError("The house cannot be used for invite repairs.")
+        if inviter_id == invitee_id:
+            raise InviteError("A player cannot invite themselves.")
+        await self._users.get_or_create(invitee_id)
+        await self._users.get_or_create(inviter_id)
+        join = await self._invites.find_join(guild_id, invitee_id)
+        if join is None:
+            join = InviteJoinRecord(
+                guild_id=guild_id,
+                invitee_id=invitee_id,
+                inviter_id=inviter_id,
+                invite_code="admin-fix",
+                status=InviteJoinStatus.JOINED,
+                joined_at=self._clock.now(),
+            )
+            inserted = await self._invites.insert_join(join)
+            if not inserted:
+                join = await self._invites.find_join(guild_id, invitee_id)
+                if join is None:
+                    raise InviteError("Could not save that invite.")
+        if join.inviter_id != inviter_id:
+            if join.is_paid():
+                raise InviteError("That player is already credited to another inviter.")
+            join.inviter_id = inviter_id
+            join.invite_code = "admin-fix"
+            if not await self._invites.replace_join(join):
+                latest = await self._invites.find_join(guild_id, invitee_id)
+                if latest is None or latest.inviter_id != inviter_id:
+                    raise InviteError("Could not move that invite to this inviter.")
+                join = latest
+        self._logger.info(
+            "invite_repaired",
+            guildId=guild_id,
+            inviteeId=invitee_id,
+            inviterId=inviter_id,
+            verified=verified,
+        )
+        if verified:
+            paid = await self.on_verified(guild_id, invitee_id)
+            return paid or join
+        return join
+
     async def on_verified(self, guild_id: str, invitee_id: str) -> InviteJoinRecord | None:
         join = await self._invites.find_join(guild_id, invitee_id)
         if join is None:

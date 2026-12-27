@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -7,6 +8,19 @@ from enum import StrEnum
 
 
 INVITE_REWARD_USD = Decimal("0.20")
+_DISCORD_ID_RE = re.compile(r"<@!?(\d{15,22})>|\b(\d{15,22})\b")
+
+
+def parse_discord_ids(raw: str) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _DISCORD_ID_RE.finditer(raw or ""):
+        value = match.group(1) or match.group(2)
+        if value in seen:
+            continue
+        seen.add(value)
+        found.append(value)
+    return found
 
 
 class InviteJoinStatus(StrEnum):
