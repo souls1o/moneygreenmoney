@@ -1541,22 +1541,28 @@ class GameTablePresenter:
         if channel is None:
             return await self._settle_coinflip(game)
         settled = game
+        posted_result = False
         try:
             for index, _side in enumerate(flips):
                 last = index == len(flips) - 1
                 message = await self._play_flip_countdown(channel.send, game, index)
                 if message is None:
-                    return await self._settle_coinflip(game)
-                if last:
                     settled = await self._settle_coinflip(game)
-                    result = self._embeds.resolved_game(settled, rerun=True)
-                else:
-                    result = self._embeds.flip_reveal(game, index)
-                await message.edit(**result.edit_kwargs())
-                result.stop()
+                    await self._post_private(settled, self._embeds.resolved_game(settled, rerun=True))
+                    return settled
+                reveal = self._embeds.flip_reveal(game, index)
+                await message.edit(**reveal.edit_kwargs())
+                reveal.stop()
+                if last:
+                    await asyncio.sleep(2)
+                    settled = await self._settle_coinflip(game)
+                    await self._post_private(settled, self._embeds.resolved_game(settled, rerun=True))
+                    posted_result = True
         except discord.HTTPException:
             self._logger.exception("flip_countdown_failed", gameId=game.game_id)
             settled = await self._settle_coinflip(game)
+            if not posted_result:
+                await self._post_private(settled, self._embeds.resolved_game(settled, rerun=True))
         return settled
 
     async def _settle_coinflip(self, game: GameRecord) -> GameRecord:
@@ -1595,14 +1601,17 @@ class GameTablePresenter:
                     return await self._settle_coinflip(game)
                 await asyncio.sleep(1)
             last = index == len(flips) - 1
+            reveal = self._embeds.flip_reveal(game, index)
+            if not await self._edit_listing(game, reveal, interaction=interaction):
+                self._logger.warning("inline_result_skipped", gameId=game.game_id)
+                return await self._settle_coinflip(game) if last else settled
             if last:
+                await asyncio.sleep(2)
                 settled = await self._settle_coinflip(game)
                 result = self._embeds.resolved_game(settled, rerun=False)
-            else:
-                result = self._embeds.flip_reveal(game, index)
-            if not await self._edit_listing(game, result, interaction=interaction):
-                self._logger.warning("inline_result_skipped", gameId=game.game_id)
-                return settled
+                if not await self._edit_listing(game, result, interaction=interaction):
+                    self._logger.warning("inline_result_skipped", gameId=game.game_id)
+                    return settled
         return settled
 
     async def _edit_limbo_frame(

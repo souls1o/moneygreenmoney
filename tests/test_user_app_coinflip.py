@@ -8,11 +8,13 @@ import pytest
 
 from casino.discord_bot.installs import is_home_guild, is_inline_game, should_number_game
 from casino.discord_bot.presentation.builder import CasinoPanel
+from casino.discord_bot.presentation.embeds import EmbedFactory
 from casino.discord_bot.presentation.table import GameTablePresenter
 from casino.domain.enums import CoinSide, GameStatus, GameType
 from casino.domain.records import GameRecord
 from casino.errors import InsufficientBalanceError
 from tests.test_game_service import GameHarness
+from tests.test_profile_history import _Container, _panel_text
 
 
 class _Settings:
@@ -113,6 +115,35 @@ async def test_cancelled_home_games_do_not_consume_history_numbers() -> None:
     assert resolved.display_title() == "Coinflip #1"
     assert cancelled_flip.game_number is None
     assert cancelled_dice.game_number is None
+
+
+def test_first_to_one_flip_reveal_is_separate_from_result() -> None:
+    factory = EmbedFactory(_Container())  # type: ignore[arg-type]
+    game = GameRecord(
+        game_id="g1",
+        status=GameStatus.COMPLETED,
+        creator_id="1",
+        bet_amount_lamports=50_000_000,
+        currency="USD",
+        bet_amount_fiat=Decimal("5"),
+        game_type=GameType.COINFLIP,
+        heads_ids=["1"],
+        tails_ids=["2"],
+        winner_ids=["1"],
+        winner_id="1",
+        first_to=1,
+        coin_result=CoinSide.HEADS,
+        coin_flips=[CoinSide.HEADS],
+    )
+    reveal = factory.flip_reveal(game, 0)
+    result = factory.resolved_game(game, rerun=True)
+    reveal_text = _panel_text(reveal)
+    result_text = _panel_text(result)
+    assert "The coin landed on **Heads**." in reveal_text
+    assert "has won the match" not in reveal_text
+    assert "has won the match" in result_text
+    reveal.stop()
+    result.stop()
 
 
 def test_v2_edit_kwargs_omit_null_embed() -> None:

@@ -1290,16 +1290,16 @@ class EmbedFactory:
         side = flips[flip_index] if flip_index < len(flips) else game.coin_result
         landed = (side.value if side else "—").title()
         target = game.first_to or 1
-        return (
-            self.builder(
-                f"Flip {flip_index + 1}",
-                description=(
-                    f"The coin landed on **{landed}**.\n"
-                    f"{self._coinflip_score_line(game, through=flip_index + 1)}\n"
-                ),
+        if target > 1:
+            title = f"Flip {flip_index + 1}"
+            description = (
+                f"The coin landed on **{landed}**.\n"
+                f"{self._coinflip_score_line(game, through=flip_index + 1)}\n"
             )
-            .build()
-        )
+        else:
+            title = "Coinflip"
+            description = f"The coin landed on **{landed}**."
+        return self.builder(title, description=description).build()
 
     def resolved_game(self, game: GameRecord, *, rerun: bool = False) -> CasinoPanel:
         if game.is_blackjack():
@@ -2392,7 +2392,7 @@ class EmbedFactory:
         )
         if not history:
             builder.persistent()
-        builder.field("Status", status).field("Standings", "\n".join(standings))
+        builder.field("Standings", "\n".join(standings))
         if week:
             builder.field("Week", week)
         if not history:
