@@ -171,6 +171,7 @@ async def test_join_without_verification_does_not_pay() -> None:
     stats = await harness.service.stats("1", "inviter")
     assert stats.valid_invites == 0
     assert stats.pending_invites == 1
+    assert stats.unverified_ids == ("invitee",)
     inviter = await harness.users_repo.find_by_discord_id("inviter")
     assert inviter is not None
     assert inviter.sol_balance_lamports == 0
@@ -195,6 +196,7 @@ async def test_verified_custom_invite_pays_reward_from_house() -> None:
     stats = await harness.service.stats("1", "inviter")
     assert stats.valid_invites == 1
     assert stats.pending_invites == 0
+    assert stats.unverified_ids == ()
     assert stats.paid_lamports == expected
     assert stats.paid_usd == Decimal("0.20")
     assert stats.reward_usd == Decimal("0.20")
@@ -280,6 +282,7 @@ async def test_unfunded_house_leaves_invite_unpaid() -> None:
     stats = await harness.service.stats("1", "inviter")
     assert stats.valid_invites == 0
     assert stats.pending_invites == 1
+    assert stats.unverified_ids == ()
 
 
 def test_invites_panel_shows_reward_count_and_payout() -> None:
@@ -297,6 +300,7 @@ def test_invites_panel_shows_reward_count_and_payout() -> None:
             pending_invites=1,
             paid_lamports=6_000_000,
             paid_usd=Decimal("0.60"),
+            unverified_ids=("99",),
         ),
         member_role_configured=True,
     )
@@ -305,4 +309,6 @@ def test_invites_panel_shows_reward_count_and_payout() -> None:
     assert "3" in text
     assert "$0.60" in text
     assert "own Discord invite" in text
+    assert "Unverified" in text
+    assert "<@99>" in text
     panel.stop()

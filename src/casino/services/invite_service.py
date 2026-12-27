@@ -169,12 +169,15 @@ class InviteService:
         joins = await self._invites.list_for_inviter(guild_id, user_id)
         paid = [join for join in joins if join.is_paid()]
         pending = [join for join in joins if not join.is_paid()]
+        unverified = [join for join in joins if join.verified_at is None]
+        unverified.sort(key=lambda join: (join.joined_at is None, join.joined_at, join.invitee_id))
         return InviteStats(
             reward_usd=self._reward_usd,
             valid_invites=len(paid),
             pending_invites=len(pending),
             paid_lamports=sum(join.payout_lamports for join in paid),
             paid_usd=sum((join.payout_usd for join in paid), Decimal("0")),
+            unverified_ids=tuple(join.invitee_id for join in unverified),
         )
 
     async def _pay(self, join: InviteJoinRecord) -> InviteJoinRecord:

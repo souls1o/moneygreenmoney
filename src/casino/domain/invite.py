@@ -48,4 +48,5 @@ class InviteStats:
     pending_invites: int
     paid_lamports: int
     paid_usd: Decimal
+    unverified_ids: tuple[str, ...] = ()
     invite_url: str | None = None

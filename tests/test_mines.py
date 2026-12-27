@@ -4,16 +4,20 @@ from decimal import Decimal
 
 import pytest
 
+from casino.discord_bot.presentation.embeds import EmbedFactory
 from casino.domain.enums import CoinSide, GameStatus, GameType
 from casino.domain.mines import (
+    format_mines_multiplier,
     mines_multiplier,
     mines_payout_lamports,
     parse_mines_count,
 )
-from casino.domain.records import HOUSE_USER_ID
+from casino.domain.records import HOUSE_USER_ID, GameRecord
 from casino.errors import GameError
+from casino.utils.money import MathService
 from tests.conftest import FixedRandomService
 from tests.test_game_service import GameHarness
+from tests.test_profile_history import _Container, _panel_text, _walk_items
 
 
 def test_parse_mines_count() -> None:
@@ -132,3 +136,33 @@ async def test_mines_cashout_requires_a_gem() -> None:
     )
     with pytest.raises(GameError, match="at least one gem"):
         await harness.service.mines_cashout(game.game_id, "1")
+
+
+def test_mines_panel_shows_multiplier_and_cashout_amount() -> None:
+    factory = EmbedFactory(_Container())  # type: ignore[arg-type]
+    bet_lamports = 50_000_000
+    game = GameRecord(
+        game_id="mn_1",
+        status=GameStatus.ACTIVE,
+        creator_id="1",
+        bet_amount_lamports=bet_lamports,
+        currency="USD",
+        bet_amount_fiat=Decimal("5"),
+        bet_amount_usd=Decimal("5"),
+        game_type=GameType.MINES,
+        mines_count=3,
+        mines_revealed=[4, 8],
+        mines_tiles=[0, 1, 2],
+    )
+    gems = 2
+    multiplier = format_mines_multiplier(mines_multiplier(3, gems))
+    payout = mines_payout_lamports(bet_lamports, 3, gems)
+    cashout = MathService(300).format_fiat_symbol(Decimal("5") * Decimal(payout) / Decimal(bet_lamports), "USD")
+    panel = factory.mines_table(game)
+    text = _panel_text(panel)
+    labels = [getattr(item, "label", "") for item in _walk_items(panel.view)]
+    assert f"**{multiplier}x**" in text
+    assert f"Cash out **{cashout}**" in text
+    assert "Cash out" in labels
+    assert f"Cash out {cashout}" not in labels
+    panel.stop()

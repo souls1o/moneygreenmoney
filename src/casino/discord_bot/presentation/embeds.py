@@ -16,7 +16,7 @@ from casino.domain.affiliate import (
 from casino.domain.baccarat import BaccaratSide, baccarat_total
 from casino.domain.blackjack import BlackjackAction, BlackjackOutcome, hand_total
 from casino.domain.limbo import LIMBO_START, format_limbo_multiplier
-from casino.domain.mines import MINES_TILES, format_mines_multiplier, mines_multiplier
+from casino.domain.mines import MINES_TILES, format_mines_multiplier, mines_multiplier, mines_payout_lamports
 from casino.domain.hilo import (
     format_hilo_multiplier,
     hilo_card_label,
@@ -393,13 +393,17 @@ class EmbedFactory:
         playing = game.status is GameStatus.ACTIVE
         finished = game.status is GameStatus.COMPLETED
         current = format_mines_multiplier(mines_multiplier(game.mines_count, gems))
-        lines = [f"{self._mention(game.creator_id)} · **{game.mines_count}** mines · **{current}x**"]
+        cashout = self._mines_cashout_text(game, gems) if gems else ""
+        header = f"{self._mention(game.creator_id)} · **{game.mines_count}** mines · **{current}x**"
+        if cashout:
+            header += f" · Cash out **{cashout}**"
+        lines = [header]
         if finished:
             change = self._player_balance_change(game, game.creator_id)
             if game.mines_hit is not None:
                 lines.append(f"Hit a mine on tile **{game.mines_hit + 1}**.  {change}")
             else:
-                lines.append(f"Cashed out **{gems}** gem{'s' if gems != 1 else ''}.  {change}")
+                lines.append(f"Cashed out **{gems}** gem{'s' if gems != 1 else ''} for **{cashout}**.  {change}")
         if balance_text:
             lines.append(balance_text)
         title = self._vs_house_title(game, "Mines") if history and finished else "Mines"
@@ -1642,8 +1646,20 @@ class EmbedFactory:
             .field("Paid out", paid)
             .divider()
             .field("Waiting on verification", str(stats.pending_invites))
+            .divider()
+            .field("Unverified", self._invite_unverified_text(stats))
         )
         return builder.build()
+
+    def _invite_unverified_text(self, stats: InviteStats) -> str:
+        if not stats.unverified_ids:
+            return "None"
+        shown = stats.unverified_ids[:15]
+        lines = [self._mention(invitee_id) for invitee_id in shown]
+        extra = len(stats.unverified_ids) - len(shown)
+        if extra > 0:
+            lines.append(f"+{extra} more")
+        return "\n".join(lines)
 
     def history(
         self,
@@ -3230,6 +3246,21 @@ class EmbedFactory:
 
     def _can_show_call_bot(self, game: GameRecord) -> bool:
         return game.can_call_house_seat(max_house=1, seat=0)
+
+    def _mines_cashout_text(self, game: GameRecord, gems: int) -> str:
+        math = self._container.math
+        payout_lamports = mines_payout_lamports(game.bet_amount_lamports, game.mines_count, gems)
+        if game.bet_amount_lamports:
+            payout_fiat = (
+                game.bet_amount_fiat * Decimal(payout_lamports) / Decimal(game.bet_amount_lamports)
+            )
+        else:
+            payout_fiat = Decimal("0")
+        native = math.format_fiat_symbol(payout_fiat, game.currency)
+        if game.currency.upper() == "USD" or not game.bet_amount_lamports:
+            return native
+        payout_usd = game.stake_usd() * Decimal(payout_lamports) / Decimal(game.bet_amount_lamports)
+        return f"{native} ({math.format_fiat_symbol(payout_usd, 'USD')})"
 
     def _wager_usd(self, game: GameRecord) -> str:
         math = self._container.math
