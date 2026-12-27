@@ -97,12 +97,12 @@ class GameRepository(MongoRepository):
         )
         return [self._mapper.game_from_document(doc) async for doc in cursor]
 
-    async def list_open(self, limit: int = 20) -> list[GameRecord]:
-        cursor = (
-            self.collection.find({"status": {"$in": [GameStatus.PENDING.value, GameStatus.ACTIVE.value]}})
-            .sort("createdAt", -1)
-            .limit(limit)
-        )
+    async def list_open(self, limit: int | None = 20) -> list[GameRecord]:
+        cursor = self.collection.find(
+            {"status": {"$in": [GameStatus.PENDING.value, GameStatus.ACTIVE.value]}}
+        ).sort("createdAt", -1)
+        if limit is not None:
+            cursor = cursor.limit(limit)
         return [self._mapper.game_from_document(doc) async for doc in cursor]
 
     async def count_open(self) -> int:

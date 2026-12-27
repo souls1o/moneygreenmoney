@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import discord
@@ -46,6 +47,50 @@ class GameTablePresenter:
         self._dice_locks: dict[str, asyncio.Lock] = {}
         self._limbo_redealt: set[str] = set()
         self._blackjack_redealt: set[str] = set()
+        self._resume_lock = asyncio.Lock()
+
+    async def resume(self) -> None:
+        async with self._resume_lock:
+            settled_ids: set[str] = set()
+            try:
+                settled = await self._container.games.finalize_awaiting_coinflips()
+            except Exception:
+                self._logger.exception("coinflip_resume_failed")
+                settled = []
+            for game in settled:
+                settled_ids.add(game.game_id)
+                try:
+                    await self._present_recovered_game(game, post_outcomes=True)
+                except Exception:
+                    self._logger.exception("coinflip_resume_present_failed", gameId=game.game_id)
+            live = await self._container.games.list_live_games()
+            for game in live:
+                if game.game_id in settled_ids:
+                    continue
+                try:
+                    if game.is_dice() and game.status is GameStatus.ACTIVE:
+                        turn = game.current_turn_id()
+                        if turn is not None and is_house_seat(turn):
+                            await self._advance_house_turns(game)
+                            game = await self._container.games.get(game.game_id)
+                            if game.status is GameStatus.COMPLETED:
+                                continue
+                    await self._refresh_live_game(game)
+                except Exception:
+                    self._logger.exception("game_resume_refresh_failed", gameId=game.game_id)
+            since = datetime.now(UTC) - timedelta(hours=6)
+            try:
+                recent = await self._container.games.list_completed_since(since)
+            except Exception:
+                self._logger.exception("completed_resume_list_failed")
+                recent = []
+            for game in recent:
+                if game.game_id in settled_ids:
+                    continue
+                try:
+                    await self._present_recovered_game(game, post_outcomes=False)
+                except Exception:
+                    self._logger.exception("completed_resume_refresh_failed", gameId=game.game_id)
 
     async def _refund_unposted(self, game_id: str, reason: str) -> None:
         try:
@@ -1575,6 +1620,72 @@ class GameTablePresenter:
             self._logger.exception("rematch_post_failed", gameId=game.game_id)
             return
         await self._container.games.attach_private(game.game_id, str(channel.id), str(message.id))
+
+    async def _refresh_live_game(self, game: GameRecord) -> None:
+        if game.is_dice() and game.status is GameStatus.ACTIVE:
+            await self._delete_listing(game)
+            await self._refresh_lobby(game)
+            return
+        if game.status is GameStatus.PENDING or game.is_awaiting_settlement():
+            await self._refresh_lobby(game)
+            return
+        await self._present_recovered_game(game, post_outcomes=False)
+
+    async def _present_recovered_game(self, game: GameRecord, *, post_outcomes: bool) -> None:
+        panel = await self._recovered_panel(game)
+        edited = False
+        if game.is_dice() or (not game.is_target() and not self._is_inline(game) and game.private_channel_id):
+            if game.private_channel_id:
+                edited = await self._edit_ref(
+                    game.private_channel_id,
+                    game.private_message_id,
+                    panel,
+                    retry=True,
+                )
+            if game.status is GameStatus.COMPLETED:
+                await self._delete_listing(game)
+        else:
+            edited = await self._edit_listing(game, panel, retry=True)
+        if not edited:
+            panel.stop()
+        if post_outcomes and game.status is GameStatus.COMPLETED:
+            try:
+                await self._post_outcomes(game)
+            except Exception:
+                self._logger.exception("resume_outcomes_failed", gameId=game.game_id)
+            await self._refresh_provably_fair(game)
+            if self._admin_alerts is not None:
+                try:
+                    await self._admin_alerts.on_game_resolved(game)
+                except Exception:
+                    self._logger.exception("resume_admin_alert_failed", gameId=game.game_id)
+
+    async def _recovered_panel(self, game: GameRecord) -> CasinoPanel:
+        if game.is_blackjack():
+            return await self._embeds.blackjack_panel(game)
+        if game.is_limbo():
+            return await self._embeds.limbo_panel(game)
+        if game.is_mines():
+            return await self._embeds.mines_panel(game)
+        if game.is_baccarat():
+            return await self._embeds.house_baccarat_panel(game)
+        if game.is_tower():
+            return await self._embeds.tower_panel(game)
+        if game.is_rocket():
+            return await self._embeds.rocket_panel(game)
+        if game.is_hilo():
+            return await self._embeds.hilo_panel(game)
+        if game.is_videopoker():
+            return await self._embeds.videopoker_panel(game)
+        if game.is_target():
+            return self._embeds.target_table(game)
+        if game.is_dice() and game.status is GameStatus.COMPLETED:
+            return self._embeds.table_overview(game)
+        if game.status is GameStatus.COMPLETED and not self._is_inline(game) and game.private_channel_id:
+            return self._embeds.table_overview(game)
+        if game.status is GameStatus.COMPLETED:
+            return self._embeds.resolved_game(game, rerun=False)
+        return await self._lobby_panel(game)
 
     async def _refresh_lobby(
         self,

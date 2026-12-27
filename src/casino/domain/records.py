@@ -711,6 +711,7 @@ class WagerRaceRecord:
     ends_at: datetime | None = None
     wagers_lamports: dict[str, int] = field(default_factory=dict)
     wagers_usd_cents: dict[str, int] = field(default_factory=dict)
+    excluded_ids: list[str] = field(default_factory=list)
     prize_usd: list[str] = field(default_factory=list)
     prize_lamports: list[int] = field(default_factory=list)
     payouts_lamports: dict[str, int] = field(default_factory=dict)
@@ -726,13 +727,24 @@ class WagerRaceRecord:
     def is_open(self) -> bool:
         return self.status is WagerRaceStatus.OPEN
 
-    def ranked(self, *, limit: int = 5) -> list[tuple[str, int]]:
+    def ranked(self, *, limit: int | None = 5) -> list[tuple[str, int]]:
         from casino.domain.wager_race import ranked_entries
 
-        players = [user_id for user_id, lamports in self.wagers_lamports.items() if int(lamports) > 0]
+        excluded = set(self.excluded_ids)
+        players = [
+            user_id
+            for user_id, lamports in self.wagers_lamports.items()
+            if int(lamports) > 0 and user_id not in excluded
+        ]
         if players and all(user_id in self.wagers_usd_cents for user_id in players):
-            return ranked_entries(self.wagers_usd_cents, limit=limit)
-        return ranked_entries(self.wagers_lamports, limit=limit)
+            return ranked_entries(
+                {user_id: self.wagers_usd_cents[user_id] for user_id in players},
+                limit=limit,
+            )
+        return ranked_entries(
+            {user_id: self.wagers_lamports[user_id] for user_id in players},
+            limit=limit,
+        )
 
     def wagered_usd(self, user_id: str) -> Decimal:
         from casino.domain.wager_race import cents_to_usd

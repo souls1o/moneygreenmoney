@@ -1009,3 +1009,41 @@ async def test_reclaim_skips_games_that_posted_to_discord() -> None:
     restored = await harness.service.reclaim_unposted_games(grace_seconds=0)
     assert restored == []
     assert harness.users_repo.users["1"].sol_balance_lamports == 10_000_000_000 - 50_000_000
+
+
+@pytest.mark.asyncio
+async def test_resume_settles_coinflip_left_awaiting_after_restart() -> None:
+    harness = GameHarness(CoinSide.HEADS)
+    harness.seed_user("1", "10")
+    harness.seed_user("2", "10")
+    game = await harness.service.create_game(player1_id="1", fiat_amount=Decimal("5"), side=CoinSide.HEADS)
+    await harness.service.join_game(game.game_id, "2")
+    await harness.service.mark_ready(game.game_id, "1")
+    revealing = await harness.service.mark_ready(game.game_id, "2")
+    assert revealing.is_awaiting_settlement()
+    before = harness.users_repo.users["1"].sol_balance_lamports
+    settled = await harness.service.finalize_awaiting_coinflips()
+    assert len(settled) == 1
+    assert settled[0].status is GameStatus.COMPLETED
+    winner = settled[0].winner_ids[0]
+    assert harness.users_repo.users[winner].sol_balance_lamports > before
+    assert await harness.service.finalize_awaiting_coinflips() == []
+
+
+@pytest.mark.asyncio
+async def test_overdue_only_waits_for_coinflip_countdown_deadline() -> None:
+    harness = GameHarness(CoinSide.HEADS)
+    harness.seed_user("1", "10")
+    harness.seed_user("2", "10")
+    game = await harness.service.create_game(player1_id="1", fiat_amount=Decimal("5"), side=CoinSide.HEADS)
+    await harness.service.join_game(game.game_id, "2")
+    await harness.service.mark_ready(game.game_id, "1")
+    revealing = await harness.service.mark_ready(game.game_id, "2")
+    assert revealing.auto_flip_at is not None
+    assert await harness.service.finalize_awaiting_coinflips(overdue_only=True) == []
+    stored = await harness.service.get(game.game_id)
+    assert stored.is_awaiting_settlement()
+    harness.clock.advance(60)
+    settled = await harness.service.finalize_awaiting_coinflips(overdue_only=True)
+    assert len(settled) == 1
+    assert settled[0].status is GameStatus.COMPLETED

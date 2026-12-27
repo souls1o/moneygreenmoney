@@ -47,6 +47,7 @@ from casino.domain.tower import (
     tower_visible_floors,
 )
 from casino.domain.rain import RAIN_JOIN_STATUS, RainJoinEligibility
+from casino.domain.wager_race import race_neighborhood
 from casino.domain.invite import InviteStats
 from casino.domain.investor import InvestorPosition
 from casino.domain.enums import (
@@ -2050,7 +2051,7 @@ class EmbedFactory:
             .divider()
             .field(
                 "Other",
-                "`/profile` · `/tip` · `/rain` · `/invites` · `/affiliate`. "
+                "`/profile` · `/tip` · `/rain` · `/invites` · `/weekly` · `/affiliate`. "
             )
             .build()
         )
@@ -2428,6 +2429,53 @@ class EmbedFactory:
             builder.field("Ends", ends or "—")
         elif race.settled_at is not None:
             builder.field("Settled", discord.utils.format_dt(race.settled_at, style="F"))
+        panel = builder.build()
+        panel.allowed_mentions = discord.AllowedMentions(users=True, roles=False, everyone=False)
+        return panel
+
+    def weekly_race(
+        self,
+        race: WagerRaceRecord | None,
+        user_id: str,
+        *,
+        viewer_id: str | None = None,
+    ) -> CasinoPanel:
+        if race is None:
+            return self.builder(
+                "Weekly Wager Race",
+                description="There is no live weekly race in this server.",
+            ).build()
+        math = self._container.math
+        ranked = race.ranked(limit=None)
+        place, window = race_neighborhood(ranked, user_id)
+        you = viewer_id is None or viewer_id == user_id
+        if place is None:
+            wagered = math.format_fiat_symbol(race.wagered_usd(user_id), "USD")
+            standing = (
+                f"{self._mention(user_id)} is not ranked this week. "
+                f"Wagered `{wagered}`."
+            )
+            nearby = "Place a qualifying wager to enter the board."
+        else:
+            standing = f"{self._mention(user_id)} is in **{place}** of **{len(ranked)}**."
+            lines: list[str] = []
+            for slot, player_id in window:
+                wagered = math.format_fiat_symbol(race.wagered_usd(player_id), "USD")
+                marker = " · you" if you and player_id == user_id else ""
+                lines.append(f"**{slot}.** {self._mention(player_id)} — `{wagered}`{marker}")
+            nearby = "\n".join(lines)
+        ends = ""
+        if race.ends_at is not None:
+            ends = (
+                f"{discord.utils.format_dt(race.ends_at, style='F')} "
+                f"({discord.utils.format_dt(race.ends_at, style='R')})"
+            )
+        builder = (
+            self.builder("Weekly Wager Race", description=standing)
+            .field("Nearby", nearby)
+        )
+        if ends:
+            builder.field("Ends", ends)
         panel = builder.build()
         panel.allowed_mentions = discord.AllowedMentions(users=True, roles=False, everyone=False)
         return panel
@@ -3179,12 +3227,8 @@ class EmbedFactory:
         if user is None:
             return ""
         lamports = user.sol_balance.lamports
-        if game.status is GameStatus.ACTIVE and game.is_vs_house():
-            lamports += game.wager_for(game.creator_id).lamports
         if conceal_payout:
-            stake = game.wager_for(game.creator_id).lamports
-            extra = max(int(game.winner_payout_lamports or 0) - stake, 0)
-            lamports -= extra
+            lamports -= max(int(game.winner_payout_lamports or 0), 0)
         sol = SolAmount.from_lamports(max(lamports, 0))
         try:
             quote = await self._container.price.get_quote(allow_stale=True)

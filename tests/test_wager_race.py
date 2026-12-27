@@ -9,6 +9,7 @@ from casino.domain.investor import equity_lamports
 from casino.domain.records import GuildConfigRecord, UserRecord
 from casino.domain.wager_race import (
     qualifying_lamports,
+    race_neighborhood,
     race_week_end,
     race_week_start,
     ranked_entries,
@@ -51,6 +52,27 @@ def test_ranked_entries_sort_by_wager() -> None:
     assert ranked[0][1] == 50
     assert {ranked[0][0], ranked[1][0]} == {"b", "c"}
     assert ranked[2] == ("a", 10)
+
+
+def test_ranked_entries_can_return_the_full_board() -> None:
+    ranked = ranked_entries({str(index): index for index in range(1, 8)}, limit=None)
+    assert [user_id for user_id, _amount in ranked] == ["7", "6", "5", "4", "3", "2", "1"]
+
+
+def test_race_neighborhood_shows_two_ahead_and_two_behind() -> None:
+    ranked = [(str(place), 100 - place) for place in range(1, 8)]
+    place, window = race_neighborhood(ranked, "4")
+    assert place == 4
+    assert window == [(2, "2"), (3, "3"), (4, "4"), (5, "5"), (6, "6")]
+    first_place, first_window = race_neighborhood(ranked, "1")
+    assert first_place == 1
+    assert first_window == [(1, "1"), (2, "2"), (3, "3")]
+    last_place, last_window = race_neighborhood(ranked, "7")
+    assert last_place == 7
+    assert last_window == [(5, "5"), (6, "6"), (7, "7")]
+    missing_place, missing_window = race_neighborhood(ranked, "99")
+    assert missing_place is None
+    assert missing_window == []
 
 
 class _Configs:
@@ -184,3 +206,19 @@ async def test_recorded_usd_does_not_follow_sol_price() -> None:
     live = await races.find_open("99")
     assert live is not None
     assert live.wagered_usd("1") == Decimal("80.00")
+
+
+@pytest.mark.asyncio
+async def test_remove_from_leaderboard_drops_player_and_ignores_later_wagers() -> None:
+    service, _users, _house, races, _ledger, _clock = _service()
+    await service.ensure_open("99")
+    await service.record_wager("99", "1", 5_000_000_000, game_type=GameType.DICE)
+    await service.record_wager("99", "2", 2_000_000_000, game_type=GameType.DICE)
+    updated = await service.remove_from_leaderboard("99", "1")
+    assert updated.ranked() == [("2", 20_000)]
+    assert "1" in updated.excluded_ids
+    await service.record_wager("99", "1", 9_000_000_000, game_type=GameType.DICE)
+    live = await races.find_open("99")
+    assert live is not None
+    assert live.ranked() == [("2", 20_000)]
+    assert "1" not in live.wagers_lamports

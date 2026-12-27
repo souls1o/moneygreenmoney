@@ -198,9 +198,11 @@ class TestDocumentMapper:
             guild_id="1",
             status=WagerRaceStatus.COMPLETED,
             history_message_id="99",
+            excluded_ids=["7"],
         )
         loaded = mapper.wager_race_from_document(mapper.wager_race_to_document(race))
         assert loaded.history_message_id == "99"
+        assert loaded.excluded_ids == ["7"]
 
     def test_rain_round_trip(self) -> None:
         from datetime import UTC, datetime

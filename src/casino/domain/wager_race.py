@@ -79,12 +79,28 @@ def qualifying_usd(wager_usd: Decimal, wager_lamports: int, counted_lamports: in
     )
 
 
-def ranked_entries(wagers: dict[str, int], *, limit: int = RACE_PLACES) -> list[tuple[str, int]]:
+def ranked_entries(wagers: dict[str, int], *, limit: int | None = RACE_PLACES) -> list[tuple[str, int]]:
     ordered = sorted(
         ((user_id, int(lamports)) for user_id, lamports in wagers.items() if int(lamports) > 0),
         key=lambda item: (-item[1], item[0]),
     )
-    return ordered[:limit]
+    if limit is None:
+        return ordered
+    return ordered[: max(int(limit), 0)]
+
+
+def race_neighborhood(
+    ranked: list[tuple[str, int]],
+    user_id: str,
+    *,
+    radius: int = 2,
+) -> tuple[int | None, list[tuple[int, str]]]:
+    place = next((index for index, (player_id, _amount) in enumerate(ranked, start=1) if player_id == user_id), None)
+    if place is None:
+        return None, []
+    start = max(1, place - max(int(radius), 0))
+    end = min(len(ranked), place + max(int(radius), 0))
+    return place, [(slot, ranked[slot - 1][0]) for slot in range(start, end + 1)]
 
 
 def prizes_to_lamports(prizes_usd: list[Decimal], sol_price_usd: Decimal) -> list[int]:

@@ -1625,7 +1625,8 @@ class GameService:
         game.winner_ids = list(game.ids_for(winning_side))
         game.winner_id = game.winner_ids[0] if game.winner_ids else None
         game.status = GameStatus.ACTIVE
-        game.auto_flip_at = None
+        delay = 20 + max(int(game.first_to or 1), 1) * 15
+        game.auto_flip_at = self._clock.now() + timedelta(seconds=delay)
         replaced = await self._games.replace(game, session=session)
         if not replaced:
             raise GameError("The game could not be resolved due to a concurrent update.")
@@ -1655,6 +1656,7 @@ class GameService:
                         await self._payout_winners(
                             current, list(current.ids_for(current.winner_side)), usd_price, session=uow.session
                         )
+                        current.auto_flip_at = None
                         replaced = await self._games.replace(current, session=uow.session)
                         if not replaced:
                             raise GameError("The game could not be settled due to a concurrent update.")
@@ -1669,6 +1671,29 @@ class GameService:
                     )
                     await asyncio.sleep(0.05 * (attempt + 1))
         return current
+
+    async def list_live_games(self) -> list[GameRecord]:
+        return await self._games.list_open(limit=None)
+
+    async def list_completed_since(self, since: datetime) -> list[GameRecord]:
+        return await self._games.list_completed_since(since)
+
+    async def finalize_awaiting_coinflips(self, *, overdue_only: bool = False) -> list[GameRecord]:
+        settled: list[GameRecord] = []
+        now = self._clock.now()
+        for game in await self._games.list_open(limit=None):
+            if not game.is_awaiting_settlement() or game.winner_side is None:
+                continue
+            due = self._clock.to_utc(game.auto_flip_at)
+            if overdue_only and due is not None and due > now:
+                continue
+            try:
+                settled.append(await self.finalize_coinflip(game.game_id))
+            except Exception:
+                self._logger.exception("coinflip_resume_settle_failed", gameId=game.game_id)
+        if settled:
+            self._logger.info("coinflips_resume_settled", count=len(settled))
+        return settled
 
     async def _refund_open_game(
         self, game: GameRecord, status: GameStatus, description: str

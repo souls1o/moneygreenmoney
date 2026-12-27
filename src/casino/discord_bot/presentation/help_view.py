@@ -22,7 +22,7 @@ HELP_CATEGORIES: tuple[HelpCategory, ...] = (
     HelpCategory("wallet", "Wallet", "Balance, deposits, tips, settings"),
     HelpCategory("pvp", "Player vs player", "Coinflip, dice, target"),
     HelpCategory("house", "House games", "Games against the house"),
-    HelpCategory("social", "Social", "Profile, rain, invites, affiliate, invest"),
+    HelpCategory("social", "Social", "Profile, rain, invites, weekly race, affiliate, invest"),
     HelpCategory("admin", "Admin", "Staff commands"),
 )
 
@@ -144,6 +144,7 @@ def _help_body(embeds: EmbedFactory, category: str, *, admin: bool) -> tuple[str
                 "`/affiliate [member]` — view affiliate stats, or lock a referrer. The lock cannot be changed. "
                 "House-game bets pay a cut of expected edge. Blackjack and video poker also pay for that hand's mistakes.\n"
                 "`/invites` — valid invites and invite payouts. Share your own Discord invite; joins through it count after verification.\n"
+                "`/weekly` — your place in the weekly wager race, with 2 spots ahead and 2 spots behind.\n"
                 "`/rain <amount> <duration>` — start a rain. Joiners need 10% wager and deposit after it starts, "
                 "plus the required status.\n\n"
                 "Support tickets open from the persistent support panel."
@@ -156,6 +157,7 @@ def _help_body(embeds: EmbedFactory, category: str, *, admin: bool) -> tuple[str
                 "`/admin credit` · `/admin debit` — adjust a player's SOL.\n"
                 "`/admin cancel` — force-cancel an open coinflip.\n"
                 "`/admin expire` — auto-flip full tables that have waited an hour.\n"
+                "`/admin remove-weekly <member>` — remove a player from the current weekly race leaderboard.\n"
                 "`/admin house` — show house treasury.\n"
                 "`/admin fund-house` — add SOL to house reserves.\n"
                 "`/admin config` — set lobby, outcomes, roles, PF, and alert channels.\n"
@@ -178,7 +180,7 @@ def _help_body(embeds: EmbedFactory, category: str, *, admin: bool) -> tuple[str
             "• **Wallet** — balance, deposits, tips, settings\n"
             "• **Player vs player** — coinflip, dice, target\n"
             "• **House games** — blackjack, baccarat, limbo, mines, tower, rocket, hi-lo, video poker\n"
-            "• **Social** — profile, rain, invites, affiliate, invest\n"
+            "• **Social** — profile, rain, invites, weekly race, affiliate, invest\n"
             + ("• **Admin** — staff commands\n" if admin else "")
             + f"\nMinimum bet is **{min_bet}**. Use `/balance` to deposit, then pick a game."
         ),

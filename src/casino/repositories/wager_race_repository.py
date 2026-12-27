@@ -75,6 +75,27 @@ class WagerRaceRepository(MongoRepository):
         )
         return self._mapper.wager_race_from_document(document) if document else None
 
+    async def remove_player(
+        self,
+        race_id: str,
+        user_id: str,
+        session: AsyncIOMotorClientSession | None = None,
+    ) -> WagerRaceRecord | None:
+        document = await self.collection.find_one_and_update(
+            {"raceId": race_id, "status": WagerRaceStatus.OPEN.value},
+            {
+                "$unset": {
+                    f"wagersLamports.{user_id}": "",
+                    f"wagersUsdCents.{user_id}": "",
+                },
+                "$addToSet": {"excludedIds": user_id},
+                "$inc": {"version": 1},
+            },
+            return_document=ReturnDocument.AFTER,
+            session=session,
+        )
+        return self._mapper.wager_race_from_document(document) if document else None
+
     async def set_prizes(
         self,
         race_id: str,

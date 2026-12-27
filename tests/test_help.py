@@ -30,7 +30,9 @@ def test_help_overview_lists_categories_and_dropdown() -> None:
 def test_help_social_category_lists_invites() -> None:
     factory = EmbedFactory(_Container())  # type: ignore[arg-type]
     panel = build_help_panel(factory, owner_id="1", category="social")
-    assert "/invites" in _panel_text(panel)
+    text = _panel_text(panel)
+    assert "/invites" in text
+    assert "/weekly" in text
     panel.stop()
 
 

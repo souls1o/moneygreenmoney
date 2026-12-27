@@ -378,13 +378,15 @@ class MemoryGameRepository:
         matches.sort(key=lambda game: game.created_at or datetime.min)
         return matches[:limit]
 
-    async def list_open(self, limit: int = 20) -> list[GameRecord]:
+    async def list_open(self, limit: int | None = 20) -> list[GameRecord]:
         matches = [
             self._clone(game)
             for game in self.games.values()
             if game.status in {GameStatus.PENDING, GameStatus.ACTIVE}
         ]
         matches.sort(key=lambda game: game.created_at or datetime.min, reverse=True)
+        if limit is None:
+            return matches
         return matches[:limit]
 
     async def count_open(self) -> int:
@@ -1043,6 +1045,17 @@ class MemoryWagerRaceRepository:
         race.version += 1
         return self._clone(race)
 
+    async def remove_player(self, race_id: str, user_id: str, session=None) -> WagerRaceRecord | None:
+        race = self.items.get(race_id)
+        if race is None or race.status is not WagerRaceStatus.OPEN:
+            return None
+        race.wagers_lamports.pop(user_id, None)
+        race.wagers_usd_cents.pop(user_id, None)
+        if user_id not in race.excluded_ids:
+            race.excluded_ids.append(user_id)
+        race.version += 1
+        return self._clone(race)
+
     async def set_prizes(
         self, race_id: str, prize_usd: list[str], prize_lamports: list[int], session=None
     ) -> WagerRaceRecord | None:
@@ -1097,6 +1110,7 @@ class MemoryWagerRaceRepository:
             race,
             wagers_lamports=dict(race.wagers_lamports),
             wagers_usd_cents=dict(race.wagers_usd_cents),
+            excluded_ids=list(race.excluded_ids),
             prize_usd=list(race.prize_usd),
             prize_lamports=list(race.prize_lamports),
             payouts_lamports=dict(race.payouts_lamports),

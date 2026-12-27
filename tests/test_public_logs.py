@@ -49,3 +49,43 @@ def test_settled_wager_race_history_shows_paid_places() -> None:
     assert "<@11>" in text
     assert "paid" in text
     panel.stop()
+
+
+def _weekly_race() -> WagerRaceRecord:
+    players = {str(place): (8 - place) * 1_000_000_000 for place in range(1, 8)}
+    cents = {user_id: (8 - int(user_id)) * 10_000 for user_id in players}
+    return WagerRaceRecord(
+        race_id="wr_live",
+        guild_id="1",
+        status=WagerRaceStatus.OPEN,
+        starts_at=datetime(2026, 12, 20, 10, 0, tzinfo=UTC),
+        ends_at=datetime(2026, 12, 27, 10, 0, tzinfo=UTC),
+        wagers_lamports=players,
+        wagers_usd_cents=cents,
+        prize_usd=["100", "50", "25", "10", "10"],
+    )
+
+
+def test_weekly_panel_shows_place_and_neighbors() -> None:
+    factory = EmbedFactory(_Container())  # type: ignore[arg-type]
+    panel = factory.weekly_race(_weekly_race(), "4", viewer_id="4")
+    text = _panel_text(panel)
+    assert "is in **4** of **7**" in text
+    assert "**2.** <@2>" in text
+    assert "**3.** <@3>" in text
+    assert "**4.** <@4>" in text
+    assert "· you" in text
+    assert "**5.** <@5>" in text
+    assert "**6.** <@6>" in text
+    assert "<@1>" not in text
+    assert "<@7>" not in text
+    panel.stop()
+
+
+def test_weekly_panel_unranked_player() -> None:
+    factory = EmbedFactory(_Container())  # type: ignore[arg-type]
+    panel = factory.weekly_race(_weekly_race(), "99", viewer_id="99")
+    text = _panel_text(panel)
+    assert "not ranked this week" in text
+    assert "Place a qualifying wager" in text
+    panel.stop()

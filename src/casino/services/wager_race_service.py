@@ -19,7 +19,7 @@ from casino.domain.wager_race import (
     race_week_start,
     usd_cents,
 )
-from casino.errors import InsufficientHouseReserveError, NotFoundError
+from casino.errors import InsufficientHouseReserveError, NotFoundError, ValidationError
 from casino.logging.logger import get_logger
 from casino.repositories.house_repository import HouseRepository
 from casino.repositories.wager_race_repository import WagerRaceRepository
@@ -65,6 +65,20 @@ class WagerRaceService:
     async def list_completed_for_guild(self, guild_id: str) -> list[WagerRaceRecord]:
         return await self._races.list_completed_for_guild(guild_id)
 
+    async def remove_from_leaderboard(self, guild_id: str, user_id: str) -> WagerRaceRecord:
+        live = await self._races.find_open(guild_id)
+        if live is None:
+            raise ValidationError("There is no live weekly race in this server.")
+        if user_id in live.excluded_ids:
+            raise ValidationError("That player is already off this week's leaderboard.")
+        if int(live.wagers_lamports.get(user_id, 0)) <= 0:
+            raise ValidationError("That player is not on this week's leaderboard.")
+        updated = await self._races.remove_player(live.race_id, user_id)
+        if updated is None:
+            raise ValidationError("The weekly race could not be updated.")
+        self._logger.info("wager_race_player_removed", raceId=live.race_id, userId=user_id)
+        return updated
+
     async def record_wager(
         self,
         guild_id: str | None,
@@ -86,6 +100,8 @@ class WagerRaceService:
         live = await self._races.find_open(guild_id, session=session)
         if live is None:
             return None
+        if user_id in live.excluded_ids:
+            return live
         now = self._clock.now()
         if live.ends_at is not None and live.ends_at <= now:
             return None

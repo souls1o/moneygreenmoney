@@ -38,6 +38,15 @@ class GameExpiryWorker:
                     await self._on_expired(game)
                 except Exception:
                     self._logger.exception("auto_flip_listener_failed", gameId=game.game_id)
+        settled = await self._games.finalize_awaiting_coinflips(overdue_only=True)
+        if settled:
+            self._logger.info("overdue_coinflips_settled", count=len(settled))
+        if self._on_expired is not None:
+            for game in settled:
+                try:
+                    await self._on_expired(game)
+                except Exception:
+                    self._logger.exception("coinflip_settle_listener_failed", gameId=game.game_id)
         closed = await self._games.close_idle_tables()
         if closed:
             self._logger.info("idle_tables_closed", count=len(closed))

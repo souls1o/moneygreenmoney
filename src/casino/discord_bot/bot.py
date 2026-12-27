@@ -28,6 +28,7 @@ from casino.discord_bot.cogs.rain import RainCog
 from casino.discord_bot.cogs.settings import SettingsCog
 from casino.discord_bot.cogs.support import SupportCog
 from casino.discord_bot.cogs.verification import VerificationCog
+from casino.discord_bot.cogs.weekly import WeeklyCog
 from casino.discord_bot.presentation.admin_alerts import AdminChannelPresenter
 from casino.discord_bot.presentation.errors import DiscordErrorPresenter
 from casino.discord_bot.presentation.interactions import send_panel
@@ -106,6 +107,7 @@ class CasinoBot(commands.Bot):
         await self.add_cog(ProfileCog(self, self.container))
         await self.add_cog(AffiliateCog(self, self.container))
         await self.add_cog(InvitesCog(self, self.container))
+        await self.add_cog(WeeklyCog(self, self.container))
         await self.add_cog(InvestCog(self, self.container))
         await self.add_cog(SettingsCog(self, self.container))
         await self.add_cog(AdminCog(self, self.container))
@@ -159,6 +161,10 @@ class CasinoBot(commands.Bot):
             await self.wager_race.resume()
         except Exception:
             self._logger.exception("wager_race_resume_failed")
+        try:
+            await self.tables.resume()
+        except Exception:
+            self._logger.exception("game_resume_failed")
 
     async def on_app_command_error(
         self, interaction: discord.Interaction, error: discord.app_commands.AppCommandError

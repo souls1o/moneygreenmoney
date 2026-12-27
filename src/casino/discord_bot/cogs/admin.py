@@ -118,6 +118,31 @@ class AdminCog(commands.Cog):
             self._embeds.success("Auto-flip pass", f"Resolved `{count}` full tables."),
         )
 
+    @admin.command(name="remove-weekly", description="Remove a player from the current weekly race leaderboard")
+    @app_commands.describe(member="Player to remove from this week's race")
+    async def remove_weekly(self, interaction: discord.Interaction, member: discord.Member) -> None:
+        await ack(interaction)
+        await self._guard(interaction)
+        if interaction.guild_id is None:
+            await send_panel(interaction, self._embeds.error("Use this command in a server."))
+            return
+        with LogContext.bind(userId=str(member.id), guildId=str(interaction.guild_id)):
+            race = await self._container.wager_races.remove_from_leaderboard(
+                str(interaction.guild_id),
+                str(member.id),
+            )
+            from casino.discord_bot.bot import CasinoBot
+
+            if isinstance(self.bot, CasinoBot):
+                await self.bot.wager_race.on_open(race)
+            await send_panel(
+                interaction,
+                self._embeds.success(
+                    "Removed from weekly race",
+                    f"{member.mention} is off this week's leaderboard. Their later wagers will not count until the next race.",
+                ),
+            )
+
     @admin.command(name="house", description="Show house treasury")
     async def house(self, interaction: discord.Interaction) -> None:
         await ack(interaction)

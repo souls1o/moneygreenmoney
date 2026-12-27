@@ -5,6 +5,7 @@ from decimal import Decimal
 
 import pytest
 
+from casino.discord_bot.presentation.embeds import EmbedFactory
 from casino.domain.blackjack import (
     BlackjackAction,
     BlackjackCard,
@@ -23,8 +24,9 @@ from casino.domain.enums import CoinSide, GameStatus, GameType, LedgerEntryType
 from casino.domain.records import HOUSE_USER_ID
 from casino.errors import GameError
 from casino.utils.rng import ProvablyFairService
-from tests.conftest import FixedRandomService
+from tests.conftest import FixedRandomService, StubPriceService
 from tests.test_game_service import GameHarness
+from tests.test_profile_history import _panel_text
 
 T = BlackjackCard(rank=9, suit=0)
 SIX = BlackjackCard(rank=5, suit=1)
@@ -320,6 +322,69 @@ async def test_concurrent_blackjack_hands_from_multiple_players() -> None:
     assert resolved_second.creator_id == "2"
     assert harness.users_repo.users["1"].sol_balance_lamports != 10_000_000_000
     assert harness.users_repo.users["2"].sol_balance_lamports != 10_000_000_000
+
+
+class _BalanceUsers:
+    def __init__(self, users) -> None:
+        self._users = users
+
+    async def get(self, discord_id: str):
+        return self._users.get(discord_id)
+
+
+class _BalancePrice(StubPriceService):
+    def peek_cache(self):
+        return self._quote
+
+
+class _BalanceContainer:
+    def __init__(self, harness: GameHarness) -> None:
+        self.users = _BalanceUsers(harness.users_repo.users)
+        self.price = _BalancePrice(Decimal("100"))
+        self.math = harness.math
+
+
+@pytest.mark.asyncio
+async def test_blackjack_balance_header_shows_wallet_after_wager() -> None:
+    harness = _harness([T, SIX, NINE, FIVE])
+    harness.seed_user("1", "0.005")
+    game = await harness.service.create_game(
+        player1_id="1",
+        fiat_amount=Decimal("0.50"),
+        side=CoinSide.HEADS,
+        game_type=GameType.BLACKJACK,
+    )
+    factory = EmbedFactory(_BalanceContainer(harness))  # type: ignore[arg-type]
+    panel = await factory.blackjack_panel(game)
+    text = _panel_text(panel)
+    panel.stop()
+    assert game.status is GameStatus.ACTIVE
+    assert harness.users_repo.users["1"].sol_balance_lamports == 0
+    assert "Balance **$0.00**" in text
+    assert "Balance **$0.50**" not in text
+
+
+@pytest.mark.asyncio
+async def test_blackjack_balance_header_hides_payout_until_result() -> None:
+    harness = _harness([T, SIX, NINE, T, T])
+    harness.seed_user("1", "0.01")
+    game = await harness.service.create_game(
+        player1_id="1",
+        fiat_amount=Decimal("0.50"),
+        side=CoinSide.HEADS,
+        game_type=GameType.BLACKJACK,
+    )
+    resolved = await harness.service.blackjack_action(game.game_id, "1", BlackjackAction.STAND)
+    factory = EmbedFactory(_BalanceContainer(harness))  # type: ignore[arg-type]
+    hidden = await factory.blackjack_panel(resolved, show_result=False)
+    shown = await factory.blackjack_panel(resolved)
+    hidden_text = _panel_text(hidden)
+    shown_text = _panel_text(shown)
+    hidden.stop()
+    shown.stop()
+    assert resolved.winner_ids == ["1"]
+    assert "Balance **$0.50**" in hidden_text
+    assert "Balance **$1.50**" in shown_text
 
 
 @pytest.mark.asyncio
