@@ -1653,6 +1653,7 @@ class EmbedFactory:
         stats: InviteStats,
         *,
         member_role_configured: bool,
+        event_active: bool = True,
     ) -> CasinoPanel:
         math = self._container.math
         reward = math.format_fiat_symbol(stats.reward_usd, "USD")
@@ -1660,12 +1661,15 @@ class EmbedFactory:
             f"{math.format_fiat_symbol(stats.paid_usd, 'USD')} "
             f"({math.format_sol(SolAmount.from_lamports(stats.paid_lamports))} SOL)"
         )
-        description = (
-            f"Share your own Discord invite. A join pays **{reward}** after the invitee verifies "
-            "and receives the Member role. Rewards come from the house book."
-        )
-        if not member_role_configured:
-            description += " An admin must set the Member role in `/admin config` before invites can pay."
+        if event_active:
+            description = (
+                f"Share your own Discord invite. A join pays **{reward}** after the invitee verifies "
+                "and receives the Member role. Rewards come from the house book."
+            )
+            if not member_role_configured:
+                description += " An admin must set the Member role in `/admin config` before invites can pay."
+        else:
+            description = "The invite event has ended. Past invite payouts stay on this panel. New joins are not tracked or paid."
         builder = (
             self.builder("Invites", description=description)
             .thumbnail(member.display_avatar.url)
@@ -1904,7 +1908,7 @@ class EmbedFactory:
 
     async def _on_house_deposit(self, interaction: discord.Interaction) -> None:
         try:
-            self._require_house_stats_admin(interaction)
+            await self._require_house_stats_admin(interaction)
             await interaction.response.send_message(
                 **self.house_deposit().send_kwargs(ephemeral=True)
             )
@@ -1913,7 +1917,7 @@ class EmbedFactory:
 
     async def _on_house_withdraw(self, interaction: discord.Interaction) -> None:
         try:
-            self._require_house_stats_admin(interaction)
+            await self._require_house_stats_admin(interaction)
             founder = await self._container.admin.founder_withdrawable()
             quote = await self._container.price.get_quote(allow_stale=True)
             balance_text = self._container.math.format_fiat_symbol(
@@ -1942,14 +1946,10 @@ class EmbedFactory:
         else:
             await interaction.response.send_message(**kwargs)
 
-    def _require_house_stats_admin(self, interaction: discord.Interaction) -> None:
-        member = interaction.user
-        if isinstance(member, discord.Member) and member.guild_permissions.administrator:
-            return
-        self._container.permissions.require_admin(
-            member.id,
-            [role.id for role in member.roles] if isinstance(member, discord.Member) else [],
-        )
+    async def _require_house_stats_admin(self, interaction: discord.Interaction) -> None:
+        from casino.discord_bot.staff import require_staff_command
+
+        await require_staff_command(interaction, self._container, "admin:fund-house")
 
     def house_deposit(self) -> CasinoPanel:
         address = self._container.deposits.house_address() or "not ready"
@@ -2051,7 +2051,7 @@ class EmbedFactory:
             .divider()
             .field(
                 "Other",
-                "`/profile` · `/tip` · `/rain` · `/invites` · `/weekly` · `/affiliate`. "
+                "`/profile` · `/tip` · `/rain` · `/weekly` · `/affiliate`. "
             )
             .build()
         )
@@ -2261,56 +2261,201 @@ class EmbedFactory:
             .build()
         )
 
-    def guild_config(self, config: GuildConfigRecord) -> EmbedBuilder:
+    def guild_config(self, config: GuildConfigRecord, *, section: str = "overview") -> EmbedBuilder:
+        titles = {
+            "overview": "Admin config",
+            "coinflip": "Admin config · Coinflip",
+            "dice": "Admin config · Dice",
+            "house": "Admin config · House games",
+            "tables": "Admin config · Live tables",
+            "race": "Admin config · Wager race",
+            "rain": "Admin config · Rain",
+            "access": "Admin config · Access",
+            "roles": "Admin config · Roles",
+            "support": "Admin config · Support",
+            "alerts": "Admin config · Alerts",
+        }
+        selected = section if section in titles else "overview"
+        builder = self.builder(titles[selected], description=self._guild_config_description(selected)).timeout(300)
+        if selected == "overview":
+            return self._guild_config_overview(builder, config)
+        return self._guild_config_section(builder, config, selected)
+
+    def _guild_config_description(self, section: str) -> str:
+        return {
+            "overview": "Choose a section from the dropdown. Each section only shows the channels and roles that belong to it.",
+            "coinflip": "Open tables list in the lobby. Finished games post to outcomes. Private tables are created in the category.",
+            "dice": "Open tables list in the lobby. Finished games post to outcomes. Private tables are created in the category.",
+            "house": (
+                "Blackjack and target open in the channel where the command is used. "
+                "Limbo, mines, tower, rocket, hi-lo, video poker, and baccarat post results to **Blackjack outcomes**."
+            ),
+            "tables": "Jackpot and baccarat keep a live panel in their channel. Settled tables post to history.",
+            "race": "The live weekly race stays in the race channel. Settled races post to logs. Player tips post to the tips channel.",
+            "rain": "Rains post in the rain channel. The ping role is optional.",
+            "access": "Members verify in the verify channel. The investor role is required for `/invest`.",
+            "roles": "Assign the Discord roles for Admin and Support, then choose which staff commands each role can use.",
+            "support": "The support panel opens tickets in the ticket category. Staff use the support role. Closed tickets post to logs.",
+            "alerts": "Provably fair posts the public seed panel. Deposit, withdrawal, and house ledger alerts stay in staff channels.",
+        }[section]
+
+    def _guild_config_overview(self, builder: EmbedBuilder, config: GuildConfigRecord) -> EmbedBuilder:
         return (
-            self.builder(
-                "Casino channel config",
-                description=(
-                    "Set the open coinflip and dice lobbies, outcome channels, private-table categories, "
-                    "the rain channel and optional rain ping, the verify channel and member role, "
-                    "jackpot, baccarat, wager race, wager race logs, tips, and history channels, "
-                    "the investor role, support tickets, the provably fair panel, and admin alert channels. "
-                    "Blackjack and target open in the channel where the command is used."
-                ),
-            )
-            .field("Open coinflips", self._channel(config.listing_channel_id(GameType.COINFLIP)))
-            .field("Open dice", self._channel(config.listing_channel_id(GameType.DICE)))
-            .field("Coinflip outcomes", self._channel(config.coinflip_outcomes_channel_id))
-            .field("Coinflip category", self._channel(config.coinflip_category_id))
-            .field("Dice outcomes", self._channel(config.dice_outcomes_channel_id))
-            .field("Dice category", self._channel(config.dice_category_id))
-            .field("Blackjack outcomes", self._channel(config.blackjack_outcomes_channel_id))
-            .field("Target outcomes", self._channel(config.target_outcomes_channel_id))
-            .field("Jackpot", self._channel(config.jackpot_channel_id))
-            .field("Jackpot history", self._channel(config.jackpot_history_channel_id))
-            .field("Baccarat", self._channel(config.baccarat_channel_id))
-            .field("Baccarat history", self._channel(config.baccarat_history_channel_id))
-            .field("Wager race", self._channel(config.wager_race_channel_id))
-            .field("Wager race logs", self._channel(config.wager_race_history_channel_id))
-            .field("Tips", self._channel(config.tips_channel_id))
-            .field(
-                "Race prizes",
+            builder.field(
+                "Coinflip",
                 (
-                    f"1st `{self._container.math.format_fiat_symbol(config.wager_race_first_usd, 'USD')}` · "
-                    f"2nd `{self._container.math.format_fiat_symbol(config.wager_race_second_usd, 'USD')}` · "
-                    f"3rd `{self._container.math.format_fiat_symbol(config.wager_race_third_usd, 'USD')}` · "
-                    f"4th/5th `{self._container.math.format_fiat_symbol(config.wager_race_fourth_fifth_usd, 'USD')}` each"
+                    f"Lobby {self._channel(config.listing_channel_id(GameType.COINFLIP))}\n"
+                    f"Outcomes {self._channel(config.coinflip_outcomes_channel_id)}\n"
+                    f"Category {self._channel(config.coinflip_category_id)}"
                 ),
             )
-            .field("Rain", self._channel(config.rain_channel_id))
-            .field("Rain ping", self._role(config.rain_ping_role_id))
-            .field("Verify", self._channel(config.verify_channel_id))
-            .field("Member role", self._role(config.member_role_id))
-            .field("Investor role", f"{self._role(config.investor_role_id)} · required for `/invest`")
-            .field("Support panel", self._channel(config.support_channel_id))
-            .field("Support category", self._channel(config.support_category_id))
-            .field("Support role", self._role(config.support_role_id))
-            .field("Support logs", self._channel(config.support_logs_channel_id))
-            .field("Provably fair", self._channel(config.provably_fair_channel_id))
-            .field("Deposit alerts", self._channel(config.deposit_alerts_channel_id))
-            .field("Withdrawal alerts", self._channel(config.withdrawal_alerts_channel_id))
-            .field("House ledger", self._channel(config.house_ledger_channel_id))
-            .timeout(300)
+            .divider()
+            .field(
+                "Dice",
+                (
+                    f"Lobby {self._channel(config.listing_channel_id(GameType.DICE))}\n"
+                    f"Outcomes {self._channel(config.dice_outcomes_channel_id)}\n"
+                    f"Category {self._channel(config.dice_category_id)}"
+                ),
+            )
+            .divider()
+            .field(
+                "House games",
+                (
+                    f"Blackjack outcomes {self._channel(config.blackjack_outcomes_channel_id)}\n"
+                    f"Target outcomes {self._channel(config.target_outcomes_channel_id)}"
+                ),
+            )
+            .divider()
+            .field(
+                "Live tables",
+                (
+                    f"Jackpot {self._channel(config.jackpot_channel_id)} · History {self._channel(config.jackpot_history_channel_id)}\n"
+                    f"Baccarat {self._channel(config.baccarat_channel_id)} · History {self._channel(config.baccarat_history_channel_id)}"
+                ),
+            )
+            .divider()
+            .field(
+                "Wager race",
+                (
+                    f"Live {self._channel(config.wager_race_channel_id)} · Logs {self._channel(config.wager_race_history_channel_id)}\n"
+                    f"Tips {self._channel(config.tips_channel_id)}\n"
+                    f"{self._race_prizes(config)}"
+                ),
+            )
+            .divider()
+            .field(
+                "Rain",
+                f"Channel {self._channel(config.rain_channel_id)}\nPing {self._role(config.rain_ping_role_id)}",
+            )
+            .divider()
+            .field(
+                "Access",
+                (
+                    f"Verify {self._channel(config.verify_channel_id)}\n"
+                    f"Member {self._role(config.member_role_id)}\n"
+                    f"Investor {self._role(config.investor_role_id)}"
+                ),
+            )
+            .divider()
+            .field(
+                "Roles",
+                (
+                    f"Admin {self._role(config.admin_role_id)}\n"
+                    f"Support {self._role(config.support_role_id)}\n"
+                    f"{self._staff_command_summary(config)}"
+                ),
+            )
+            .divider()
+            .field(
+                "Support",
+                (
+                    f"Panel {self._channel(config.support_channel_id)} · Category {self._channel(config.support_category_id)}\n"
+                    f"Staff {self._role(config.support_role_id)} · Logs {self._channel(config.support_logs_channel_id)}"
+                ),
+            )
+            .divider()
+            .field(
+                "Alerts",
+                (
+                    f"Provably fair {self._channel(config.provably_fair_channel_id)}\n"
+                    f"Deposits {self._channel(config.deposit_alerts_channel_id)}\n"
+                    f"Withdrawals {self._channel(config.withdrawal_alerts_channel_id)}\n"
+                    f"House ledger {self._channel(config.house_ledger_channel_id)}"
+                ),
+            )
+            .footer("Channel menus show text channels. Type to search if a channel is not in the first 25.")
+        )
+
+    def _guild_config_section(self, builder: EmbedBuilder, config: GuildConfigRecord, section: str) -> EmbedBuilder:
+        if section == "coinflip":
+            builder.field("Lobby", self._channel(config.listing_channel_id(GameType.COINFLIP)))
+            builder.field("Outcomes", self._channel(config.coinflip_outcomes_channel_id))
+            builder.field("Category", self._channel(config.coinflip_category_id))
+        elif section == "dice":
+            builder.field("Lobby", self._channel(config.listing_channel_id(GameType.DICE)))
+            builder.field("Outcomes", self._channel(config.dice_outcomes_channel_id))
+            builder.field("Category", self._channel(config.dice_category_id))
+        elif section == "house":
+            builder.field("Blackjack outcomes", self._channel(config.blackjack_outcomes_channel_id))
+            builder.field("Target outcomes", self._channel(config.target_outcomes_channel_id))
+        elif section == "tables":
+            builder.field("Jackpot", self._channel(config.jackpot_channel_id))
+            builder.field("Jackpot history", self._channel(config.jackpot_history_channel_id))
+            builder.divider()
+            builder.field("Baccarat", self._channel(config.baccarat_channel_id))
+            builder.field("Baccarat history", self._channel(config.baccarat_history_channel_id))
+        elif section == "race":
+            builder.field("Live race", self._channel(config.wager_race_channel_id))
+            builder.field("Race logs", self._channel(config.wager_race_history_channel_id))
+            builder.field("Tips", self._channel(config.tips_channel_id))
+            builder.divider()
+            builder.field("Prizes", self._race_prizes(config))
+        elif section == "rain":
+            builder.field("Channel", self._channel(config.rain_channel_id))
+            builder.field("Ping role", self._role(config.rain_ping_role_id))
+        elif section == "access":
+            builder.field("Verify", self._channel(config.verify_channel_id))
+            builder.field("Member role", self._role(config.member_role_id))
+            builder.field("Investor role", self._role(config.investor_role_id))
+        elif section == "roles":
+            builder.field("Admin role", self._role(config.admin_role_id))
+            builder.field("Support role", self._role(config.support_role_id))
+            builder.divider()
+            builder.field("Admin commands", self._staff_command_list(config.admin_commands, default_all=True))
+            builder.field("Support commands", self._staff_command_list(config.support_commands, default_all=False))
+        elif section == "support":
+            builder.field("Panel", self._channel(config.support_channel_id))
+            builder.field("Category", self._channel(config.support_category_id))
+            builder.field("Staff role", self._role(config.support_role_id))
+            builder.field("Logs", self._channel(config.support_logs_channel_id))
+        elif section == "alerts":
+            builder.field("Provably fair", self._channel(config.provably_fair_channel_id))
+            builder.divider()
+            builder.field("Deposit alerts", self._channel(config.deposit_alerts_channel_id))
+            builder.field("Withdrawal alerts", self._channel(config.withdrawal_alerts_channel_id))
+            builder.field("House ledger", self._channel(config.house_ledger_channel_id))
+        return builder.footer("Pick a new value below. The panel updates in place.")
+
+    def _staff_command_summary(self, config: GuildConfigRecord) -> str:
+        admin = "all staff commands" if config.admin_commands is None else f"{len(config.admin_commands)} commands"
+        support = f"{len(config.support_commands or [])} commands"
+        return f"Admin {admin} · Support {support}"
+
+    def _staff_command_list(self, commands: list[str] | None, *, default_all: bool) -> str:
+        from casino.domain.staff import ALL_STAFF_COMMAND_KEYS, STAFF_COMMAND_LABELS
+
+        keys = list(ALL_STAFF_COMMAND_KEYS) if commands is None and default_all else list(commands or [])
+        if not keys:
+            return "None"
+        return " · ".join(f"`{STAFF_COMMAND_LABELS.get(key, key)}`" for key in keys)
+
+    def _race_prizes(self, config: GuildConfigRecord) -> str:
+        return (
+            f"1st `{self._container.math.format_fiat_symbol(config.wager_race_first_usd, 'USD')}` · "
+            f"2nd `{self._container.math.format_fiat_symbol(config.wager_race_second_usd, 'USD')}` · "
+            f"3rd `{self._container.math.format_fiat_symbol(config.wager_race_third_usd, 'USD')}` · "
+            f"4th/5th `{self._container.math.format_fiat_symbol(config.wager_race_fourth_fifth_usd, 'USD')}` each"
         )
 
     def support_hub(self) -> CasinoPanel:

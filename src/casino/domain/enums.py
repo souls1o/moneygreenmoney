@@ -115,6 +115,7 @@ class GuildConfigSlot(StrEnum):
     SUPPORT = "support"
     SUPPORT_CATEGORY = "support_category"
     SUPPORT_ROLE = "support_role"
+    ADMIN_ROLE = "admin_role"
     SUPPORT_LOGS = "support_logs"
     JACKPOT = "jackpot"
     JACKPOT_HISTORY = "jackpot_history"

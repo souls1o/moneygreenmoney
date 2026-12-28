@@ -633,6 +633,9 @@ class GuildConfigRecord:
     support_channel_id: str | None = None
     support_category_id: str | None = None
     support_role_id: str | None = None
+    admin_role_id: str | None = None
+    admin_commands: list[str] | None = None
+    support_commands: list[str] | None = None
     support_logs_channel_id: str | None = None
     support_message_id: str | None = None
     provably_fair_message_id: str | None = None

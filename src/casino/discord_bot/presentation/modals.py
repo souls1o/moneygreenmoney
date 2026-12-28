@@ -87,10 +87,9 @@ class HouseWithdrawModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
         try:
-            self._container.permissions.require_admin(
-                interaction.user.id,
-                [role.id for role in interaction.user.roles] if isinstance(interaction.user, discord.Member) else [],
-            )
+            from casino.discord_bot.staff import require_staff_command
+
+            await require_staff_command(interaction, self._container, "admin:fund-house")
             fiat = self._container.validation.parse_fiat_amount(str(self.amount.value))
             quote = await self._container.price.get_quote(allow_stale=True)
             sol_amount = self._container.math.fiat_to_sol(fiat, quote.sol_price("USD"))
@@ -815,7 +814,7 @@ class WagerRacePrizesModal(discord.ui.Modal, title="Wager race prizes"):
         bot = interaction.client
         if isinstance(bot, CasinoBot):
             await bot.wager_race.ensure(self._guild_id)
-        panel = build_admin_config(self._container, self._embeds, config, page=7)
+        panel = build_admin_config(self._container, self._embeds, config, section="race")
         await interaction.response.send_message(**panel.send_kwargs(ephemeral=True))
 
 

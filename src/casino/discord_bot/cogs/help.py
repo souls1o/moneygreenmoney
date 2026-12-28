@@ -26,7 +26,7 @@ class HelpCog(commands.Cog):
             panel = build_help_panel(
                 self._embeds,
                 owner_id=str(interaction.user.id),
-                admin=can_see_admin_help(interaction, self._container),
+                admin=await can_see_admin_help(interaction, self._container),
             )
             await send_panel(interaction, panel, ephemeral=True)
             panel.stop()

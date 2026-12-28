@@ -1,11 +1,72 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import discord
 
 from casino.container import AppContainer
 from casino.discord_bot.presentation.embeds import EmbedFactory
+from casino.discord_bot.staff import require_staff_command
 from casino.domain.enums import GuildConfigSlot
 from casino.domain.records import GuildConfigRecord
+from casino.domain.staff import ALL_STAFF_COMMAND_KEYS, STAFF_COMMANDS, normalize_staff_commands
+from casino.errors import PermissionDeniedError
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigSection:
+    value: str
+    label: str
+    description: str
+
+
+CONFIG_SECTIONS: tuple[ConfigSection, ...] = (
+    ConfigSection("overview", "Overview", "Current setup at a glance"),
+    ConfigSection("coinflip", "Coinflip", "Lobby, outcomes, private tables"),
+    ConfigSection("dice", "Dice", "Lobby, outcomes, private tables"),
+    ConfigSection("house", "House games", "Blackjack and target outcomes"),
+    ConfigSection("tables", "Live tables", "Jackpot and baccarat"),
+    ConfigSection("race", "Wager race", "Race, logs, tips, prizes"),
+    ConfigSection("rain", "Rain", "Rain channel and ping"),
+    ConfigSection("access", "Access", "Verify, member, investor"),
+    ConfigSection("roles", "Roles", "Admin and Support roles, commands"),
+    ConfigSection("support", "Support", "Tickets panel, staff, logs"),
+    ConfigSection("alerts", "Alerts", "Provably fair and staff alerts"),
+)
+
+_TEXT = [discord.ChannelType.text]
+_CATEGORY = [discord.ChannelType.category]
+
+
+class _ConfigSectionSelect(discord.ui.Select):
+    def __init__(
+        self,
+        container: AppContainer,
+        embeds: EmbedFactory,
+        *,
+        current: str,
+    ) -> None:
+        options = [
+            discord.SelectOption(
+                label=section.label,
+                value=section.value,
+                description=section.description,
+                default=section.value == current,
+            )
+            for section in CONFIG_SECTIONS
+        ]
+        super().__init__(
+            placeholder="Choose a config section",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+        self._container = container
+        self._embeds = embeds
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        section = str(self.values[0]) if self.values else "overview"
+        await _edit_config_panel(interaction, self._container, self._embeds, section=section)
 
 
 class _ConfigChannelSelect(discord.ui.ChannelSelect):
@@ -17,7 +78,7 @@ class _ConfigChannelSelect(discord.ui.ChannelSelect):
         *,
         placeholder: str,
         channel_types: list[discord.ChannelType],
-        page: int,
+        section: str,
     ) -> None:
         super().__init__(
             placeholder=placeholder,
@@ -28,29 +89,22 @@ class _ConfigChannelSelect(discord.ui.ChannelSelect):
         self._container = container
         self._embeds = embeds
         self._slot = slot
-        self._page = page
+        self._section = section
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        self._container.permissions.require_admin(
-            interaction.user.id,
-            [role.id for role in interaction.user.roles] if isinstance(interaction.user, discord.Member) else [],
-        )
-        if interaction.guild_id is None:
-            await interaction.response.send_message(
-                **self._embeds.error("Use this in a server.").send_kwargs(ephemeral=True)
-            )
+        if not await _guard_config(interaction, self._container, self._embeds):
             return
         values = self.values
         if not values:
-            await interaction.response.send_message(
-                **self._embeds.error("Select a channel.").send_kwargs(ephemeral=True)
-            )
+            await _send_config_error(interaction, self._embeds, "Select a channel.")
             return
+        if not interaction.response.is_done():
+            await interaction.response.defer()
         config = await self._container.guild_configs.set_slot(
             str(interaction.guild_id), self._slot, str(values[0].id)
         )
-        panel = build_admin_config(self._container, self._embeds, config, page=self._page)
-        await interaction.response.send_message(**panel.send_kwargs(ephemeral=True))
+        panel = build_admin_config(self._container, self._embeds, config, section=self._section)
+        await interaction.edit_original_response(**panel.edit_kwargs())
 
 
 class _ConfigRoleSelect(discord.ui.RoleSelect):
@@ -61,7 +115,7 @@ class _ConfigRoleSelect(discord.ui.RoleSelect):
         slot: GuildConfigSlot,
         *,
         placeholder: str,
-        page: int,
+        section: str,
     ) -> None:
         super().__init__(
             placeholder=placeholder,
@@ -71,24 +125,66 @@ class _ConfigRoleSelect(discord.ui.RoleSelect):
         self._container = container
         self._embeds = embeds
         self._slot = slot
-        self._page = page
+        self._section = section
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        self._container.permissions.require_admin(
-            interaction.user.id,
-            [role.id for role in interaction.user.roles] if isinstance(interaction.user, discord.Member) else [],
-        )
-        if interaction.guild_id is None:
-            await interaction.response.send_message(
-                **self._embeds.error("Use this in a server.").send_kwargs(ephemeral=True)
-            )
+        if not await _guard_config(interaction, self._container, self._embeds):
             return
+        if not interaction.response.is_done():
+            await interaction.response.defer()
         role_id = str(self.values[0].id) if self.values else None
         config = await self._container.guild_configs.set_slot(
             str(interaction.guild_id), self._slot, role_id
         )
-        panel = build_admin_config(self._container, self._embeds, config, page=self._page)
-        await interaction.response.send_message(**panel.send_kwargs(ephemeral=True))
+        panel = build_admin_config(self._container, self._embeds, config, section=self._section)
+        await interaction.edit_original_response(**panel.edit_kwargs())
+
+
+class _ConfigCommandSelect(discord.ui.Select):
+    def __init__(
+        self,
+        container: AppContainer,
+        embeds: EmbedFactory,
+        *,
+        target: str,
+        selected: list[str],
+    ) -> None:
+        options = [
+            discord.SelectOption(
+                label=label,
+                value=key,
+                default=key in selected,
+            )
+            for key, label in STAFF_COMMANDS
+        ]
+        super().__init__(
+            placeholder=f"Commands for {target}",
+            min_values=0,
+            max_values=len(options),
+            options=options,
+        )
+        self._container = container
+        self._embeds = embeds
+        self._target = target
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not await _guard_config(interaction, self._container, self._embeds):
+            return
+        if not interaction.response.is_done():
+            await interaction.response.defer()
+        commands = normalize_staff_commands(list(self.values)) or []
+        if self._target == "Admin":
+            config = await self._container.guild_configs.set_staff_commands(
+                str(interaction.guild_id),
+                admin_commands=commands,
+            )
+        else:
+            config = await self._container.guild_configs.set_staff_commands(
+                str(interaction.guild_id),
+                support_commands=commands,
+            )
+        panel = build_admin_config(self._container, self._embeds, config, section="roles")
+        await interaction.edit_original_response(**panel.edit_kwargs())
 
 
 def build_admin_config(
@@ -96,186 +192,59 @@ def build_admin_config(
     embeds: EmbedFactory,
     config: GuildConfigRecord,
     *,
-    page: int = 0,
+    section: str = "overview",
+    page: int | None = None,
 ):
-    builder = embeds.guild_config(config)
-    text = [discord.ChannelType.text]
-    category = [discord.ChannelType.category]
-    if page == 0:
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.OPEN_COINFLIP,
-                placeholder="Open coinflips channel",
-                channel_types=text,
-                page=0,
-            )
-        )
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.COINFLIP_OUTCOMES,
-                placeholder="Coinflip outcomes channel",
-                channel_types=text,
-                page=0,
-            )
-        )
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.COINFLIP_CATEGORY,
-                placeholder="Coinflip games category",
-                channel_types=category,
-                page=0,
-            )
-        )
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.PROVABLY_FAIR,
-                placeholder="Provably fair channel",
-                channel_types=text,
-                page=0,
-            )
-        )
+    selected = _section_from_page(page) if page is not None else section
+    if selected not in {item.value for item in CONFIG_SECTIONS}:
+        selected = "overview"
+    builder = embeds.guild_config(config, section=selected)
+    builder.add_item(_ConfigSectionSelect(container, embeds, current=selected))
+    if selected == "coinflip":
+        _add_channel(builder, container, embeds, GuildConfigSlot.OPEN_COINFLIP, "Open coinflips channel", _TEXT, selected)
+        _add_channel(builder, container, embeds, GuildConfigSlot.COINFLIP_OUTCOMES, "Coinflip outcomes channel", _TEXT, selected)
+        _add_channel(builder, container, embeds, GuildConfigSlot.COINFLIP_CATEGORY, "Coinflip games category", _CATEGORY, selected)
+    elif selected == "dice":
+        _add_channel(builder, container, embeds, GuildConfigSlot.OPEN_DICE, "Open dice channel", _TEXT, selected)
+        _add_channel(builder, container, embeds, GuildConfigSlot.DICE_OUTCOMES, "Dice outcomes channel", _TEXT, selected)
+        _add_channel(builder, container, embeds, GuildConfigSlot.DICE_CATEGORY, "Dice games category", _CATEGORY, selected)
+    elif selected == "house":
+        _add_channel(builder, container, embeds, GuildConfigSlot.BLACKJACK_OUTCOMES, "Blackjack outcomes channel", _TEXT, selected)
+        _add_channel(builder, container, embeds, GuildConfigSlot.TARGET_OUTCOMES, "Target outcomes channel", _TEXT, selected)
+    elif selected == "tables":
+        _add_channel(builder, container, embeds, GuildConfigSlot.JACKPOT, "Jackpot channel", _TEXT, selected)
+        _add_channel(builder, container, embeds, GuildConfigSlot.JACKPOT_HISTORY, "Jackpot history channel", _TEXT, selected)
+        _add_channel(builder, container, embeds, GuildConfigSlot.BACCARAT, "Baccarat channel", _TEXT, selected)
+        _add_channel(builder, container, embeds, GuildConfigSlot.BACCARAT_HISTORY, "Baccarat history channel", _TEXT, selected)
+    elif selected == "race":
+        _add_channel(builder, container, embeds, GuildConfigSlot.WAGER_RACE, "Weekly wager race channel", _TEXT, selected)
+        _add_channel(builder, container, embeds, GuildConfigSlot.WAGER_RACE_HISTORY, "Wager race logs channel", _TEXT, selected)
+        _add_channel(builder, container, embeds, GuildConfigSlot.TIPS, "Tips log channel", _TEXT, selected)
         builder.button(
-            "Dice channels",
-            style=discord.ButtonStyle.secondary,
-            callback=_page_callback(container, embeds, 1),
+            "Set prizes",
+            style=discord.ButtonStyle.primary,
+            callback=_wager_race_prizes_callback(container, embeds),
         )
-        builder.button(
-            "Tables",
-            style=discord.ButtonStyle.secondary,
-            callback=_page_callback(container, embeds, 4),
-        )
-        builder.button(
-            "Admin alerts",
-            style=discord.ButtonStyle.secondary,
-            callback=_page_callback(container, embeds, 2),
-        )
-    elif page == 1:
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.OPEN_DICE,
-                placeholder="Open dice channel",
-                channel_types=text,
-                page=1,
-            )
-        )
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.DICE_OUTCOMES,
-                placeholder="Dice outcomes channel",
-                channel_types=text,
-                page=1,
-            )
-        )
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.DICE_CATEGORY,
-                placeholder="Dice games category",
-                channel_types=category,
-                page=1,
-            )
-        )
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.RAIN,
-                placeholder="Rain channel",
-                channel_types=text,
-                page=1,
-            )
-        )
+    elif selected == "rain":
+        _add_channel(builder, container, embeds, GuildConfigSlot.RAIN, "Rain channel", _TEXT, selected)
         builder.add_item(
             _ConfigRoleSelect(
                 container,
                 embeds,
                 GuildConfigSlot.RAIN_PING,
                 placeholder="Rain ping (optional)",
-                page=1,
+                section=selected,
             )
         )
-        builder.button(
-            "Admin alerts",
-            style=discord.ButtonStyle.secondary,
-            callback=_page_callback(container, embeds, 2),
-        )
-        builder.button(
-            "Back",
-            style=discord.ButtonStyle.secondary,
-            callback=_page_callback(container, embeds, 0),
-        )
-    elif page == 2:
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.DEPOSIT_ALERTS,
-                placeholder="Deposit alerts channel",
-                channel_types=text,
-                page=2,
-            )
-        )
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.WITHDRAWAL_ALERTS,
-                placeholder="Withdrawal alerts channel",
-                channel_types=text,
-                page=2,
-            )
-        )
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.HOUSE_LEDGER,
-                placeholder="House ledger channel",
-                channel_types=text,
-                page=2,
-            )
-        )
-        builder.button(
-            "Verify",
-            style=discord.ButtonStyle.secondary,
-            callback=_page_callback(container, embeds, 3),
-        )
-        builder.button(
-            "Back",
-            style=discord.ButtonStyle.secondary,
-            callback=_page_callback(container, embeds, 1),
-        )
-    elif page == 3:
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.VERIFY,
-                placeholder="Verify channel",
-                channel_types=text,
-                page=3,
-            )
-        )
+    elif selected == "access":
+        _add_channel(builder, container, embeds, GuildConfigSlot.VERIFY, "Verify channel", _TEXT, selected)
         builder.add_item(
             _ConfigRoleSelect(
                 container,
                 embeds,
                 GuildConfigSlot.MEMBER_ROLE,
                 placeholder="Member role",
-                page=3,
+                section=selected,
             )
         )
         builder.add_item(
@@ -284,69 +253,17 @@ def build_admin_config(
                 embeds,
                 GuildConfigSlot.INVESTOR_ROLE,
                 placeholder="Investor role",
-                page=3,
+                section=selected,
             )
         )
-        builder.button(
-            "Tickets",
-            style=discord.ButtonStyle.secondary,
-            callback=_page_callback(container, embeds, 5),
-        )
-        builder.button(
-            "Back",
-            style=discord.ButtonStyle.secondary,
-            callback=_page_callback(container, embeds, 2),
-        )
-    elif page == 4:
+    elif selected == "roles":
         builder.add_item(
-            _ConfigChannelSelect(
+            _ConfigRoleSelect(
                 container,
                 embeds,
-                GuildConfigSlot.BLACKJACK_OUTCOMES,
-                placeholder="Blackjack outcomes channel",
-                channel_types=text,
-                page=4,
-            )
-        )
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.TARGET_OUTCOMES,
-                placeholder="Target outcomes channel",
-                channel_types=text,
-                page=4,
-            )
-        )
-        builder.button(
-            "Jackpot",
-            style=discord.ButtonStyle.secondary,
-            callback=_page_callback(container, embeds, 6),
-        )
-        builder.button(
-            "Back",
-            style=discord.ButtonStyle.secondary,
-            callback=_page_callback(container, embeds, 0),
-        )
-    elif page == 5:
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.SUPPORT,
-                placeholder="Support panel channel",
-                channel_types=text,
-                page=5,
-            )
-        )
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.SUPPORT_CATEGORY,
-                placeholder="Ticket category",
-                channel_types=category,
-                page=5,
+                GuildConfigSlot.ADMIN_ROLE,
+                placeholder="Admin role",
+                section=selected,
             )
         )
         builder.add_item(
@@ -354,126 +271,82 @@ def build_admin_config(
                 container,
                 embeds,
                 GuildConfigSlot.SUPPORT_ROLE,
+                placeholder="Support role",
+                section=selected,
+            )
+        )
+        admin_selected = (
+            list(ALL_STAFF_COMMAND_KEYS) if config.admin_commands is None else list(config.admin_commands)
+        )
+        builder.add_item(
+            _ConfigCommandSelect(container, embeds, target="Admin", selected=admin_selected)
+        )
+        builder.add_item(
+            _ConfigCommandSelect(
+                container,
+                embeds,
+                target="Support",
+                selected=list(config.support_commands or []),
+            )
+        )
+    elif selected == "support":
+        _add_channel(builder, container, embeds, GuildConfigSlot.SUPPORT, "Support panel channel", _TEXT, selected)
+        _add_channel(builder, container, embeds, GuildConfigSlot.SUPPORT_CATEGORY, "Ticket category", _CATEGORY, selected)
+        builder.add_item(
+            _ConfigRoleSelect(
+                container,
+                embeds,
+                GuildConfigSlot.SUPPORT_ROLE,
                 placeholder="Support staff role",
-                page=5,
+                section=selected,
             )
         )
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.SUPPORT_LOGS,
-                placeholder="Ticket logs channel",
-                channel_types=text,
-                page=5,
-            )
-        )
-        builder.button(
-            "Back",
-            style=discord.ButtonStyle.secondary,
-            callback=_page_callback(container, embeds, 3),
-        )
-    elif page == 6:
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.JACKPOT,
-                placeholder="Jackpot channel",
-                channel_types=text,
-                page=6,
-            )
-        )
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.JACKPOT_HISTORY,
-                placeholder="Jackpot history channel",
-                channel_types=text,
-                page=6,
-            )
-        )
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.BACCARAT,
-                placeholder="Baccarat channel",
-                channel_types=text,
-                page=6,
-            )
-        )
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.BACCARAT_HISTORY,
-                placeholder="Baccarat history channel",
-                channel_types=text,
-                page=6,
-            )
-        )
-        builder.button(
-            "Wager race",
-            style=discord.ButtonStyle.secondary,
-            callback=_page_callback(container, embeds, 7),
-        )
-        builder.button(
-            "Back",
-            style=discord.ButtonStyle.secondary,
-            callback=_page_callback(container, embeds, 4),
-        )
-    elif page == 7:
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.WAGER_RACE,
-                placeholder="Weekly wager race channel",
-                channel_types=text,
-                page=7,
-            )
-        )
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.WAGER_RACE_HISTORY,
-                placeholder="Wager race logs channel",
-                channel_types=text,
-                page=7,
-            )
-        )
-        builder.add_item(
-            _ConfigChannelSelect(
-                container,
-                embeds,
-                GuildConfigSlot.TIPS,
-                placeholder="Tips log channel",
-                channel_types=text,
-                page=7,
-            )
-        )
-        builder.button(
-            "Set prizes",
-            style=discord.ButtonStyle.primary,
-            callback=_wager_race_prizes_callback(container, embeds),
-        )
-        builder.button(
-            "Back",
-            style=discord.ButtonStyle.secondary,
-            callback=_page_callback(container, embeds, 6),
-        )
+        _add_channel(builder, container, embeds, GuildConfigSlot.SUPPORT_LOGS, "Ticket logs channel", _TEXT, selected)
+    elif selected == "alerts":
+        _add_channel(builder, container, embeds, GuildConfigSlot.PROVABLY_FAIR, "Provably fair channel", _TEXT, selected)
+        _add_channel(builder, container, embeds, GuildConfigSlot.DEPOSIT_ALERTS, "Deposit alerts channel", _TEXT, selected)
+        _add_channel(builder, container, embeds, GuildConfigSlot.WITHDRAWAL_ALERTS, "Withdrawal alerts channel", _TEXT, selected)
+        _add_channel(builder, container, embeds, GuildConfigSlot.HOUSE_LEDGER, "House ledger channel", _TEXT, selected)
     return builder.build()
+
+
+def _add_channel(
+    builder,
+    container: AppContainer,
+    embeds: EmbedFactory,
+    slot: GuildConfigSlot,
+    placeholder: str,
+    channel_types: list[discord.ChannelType],
+    section: str,
+) -> None:
+    builder.add_item(
+        _ConfigChannelSelect(
+            container,
+            embeds,
+            slot,
+            placeholder=placeholder,
+            channel_types=channel_types,
+            section=section,
+        )
+    )
+
+
+def _section_from_page(page: int) -> str:
+    return {
+        0: "coinflip",
+        1: "dice",
+        2: "alerts",
+        3: "access",
+        4: "house",
+        5: "support",
+        6: "tables",
+        7: "race",
+    }.get(page, "overview")
 
 
 def _wager_race_prizes_callback(container: AppContainer, embeds: EmbedFactory):
     async def callback(interaction: discord.Interaction) -> None:
-        if interaction.guild_id is None:
-            await interaction.response.send_message(
-                **embeds.error("Use this in a server.").send_kwargs(ephemeral=True)
-            )
+        if not await _guard_config(interaction, container, embeds):
             return
         from casino.discord_bot.presentation.modals import WagerRacePrizesModal
 
@@ -482,15 +355,45 @@ def _wager_race_prizes_callback(container: AppContainer, embeds: EmbedFactory):
     return callback
 
 
-def _page_callback(container: AppContainer, embeds: EmbedFactory, page: int):
-    async def callback(interaction: discord.Interaction) -> None:
-        if interaction.guild_id is None:
-            await interaction.response.send_message(
-                **embeds.error("Use this in a server.").send_kwargs(ephemeral=True)
-            )
-            return
-        config = await container.guild_configs.get(str(interaction.guild_id))
-        panel = build_admin_config(container, embeds, config, page=page)
-        await interaction.response.edit_message(**panel.edit_kwargs())
+async def _edit_config_panel(
+    interaction: discord.Interaction,
+    container: AppContainer,
+    embeds: EmbedFactory,
+    *,
+    section: str,
+) -> None:
+    if not await _guard_config(interaction, container, embeds):
+        return
+    if not interaction.response.is_done():
+        await interaction.response.defer()
+    config = await container.guild_configs.get(str(interaction.guild_id))
+    panel = build_admin_config(container, embeds, config, section=section)
+    await interaction.edit_original_response(**panel.edit_kwargs())
 
-    return callback
+
+async def _guard_config(
+    interaction: discord.Interaction,
+    container: AppContainer,
+    embeds: EmbedFactory,
+) -> bool:
+    if interaction.guild_id is None:
+        await _send_config_error(interaction, embeds, "Use this in a server.")
+        return False
+    try:
+        await require_staff_command(interaction, container, "admin:config")
+    except PermissionDeniedError as exc:
+        await _send_config_error(interaction, embeds, str(exc))
+        return False
+    return True
+
+
+async def _send_config_error(
+    interaction: discord.Interaction,
+    embeds: EmbedFactory,
+    message: str,
+) -> None:
+    panel = embeds.error(message)
+    if interaction.response.is_done():
+        await interaction.followup.send(**panel.send_kwargs(ephemeral=True))
+        return
+    await interaction.response.send_message(**panel.send_kwargs(ephemeral=True))

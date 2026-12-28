@@ -36,6 +36,7 @@ _SLOT_FIELDS: dict[GuildConfigSlot, str] = {
     GuildConfigSlot.SUPPORT: "supportChannelId",
     GuildConfigSlot.SUPPORT_CATEGORY: "supportCategoryId",
     GuildConfigSlot.SUPPORT_ROLE: "supportRoleId",
+    GuildConfigSlot.ADMIN_ROLE: "adminRoleId",
     GuildConfigSlot.SUPPORT_LOGS: "supportLogsChannelId",
     GuildConfigSlot.JACKPOT: "jackpotChannelId",
     GuildConfigSlot.JACKPOT_HISTORY: "jackpotHistoryChannelId",
@@ -255,6 +256,33 @@ class GuildConfigRepository(MongoRepository):
             {"guildId": guild_id},
             {
                 "$set": {"wagerRaceMessageId": message_id, "updatedAt": now},
+                "$inc": {"version": 1},
+                "$setOnInsert": {"guildId": guild_id},
+            },
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+            session=session,
+        )
+        return self._mapper.guild_config_from_document(document)
+
+    async def set_staff_commands(
+        self,
+        guild_id: str,
+        *,
+        admin_commands: list[str] | None = None,
+        support_commands: list[str] | None = None,
+        now: datetime,
+        session: AsyncIOMotorClientSession | None = None,
+    ) -> GuildConfigRecord:
+        fields: dict[str, object] = {"updatedAt": now}
+        if admin_commands is not None:
+            fields["adminCommands"] = admin_commands
+        if support_commands is not None:
+            fields["supportCommands"] = support_commands
+        document = await self.collection.find_one_and_update(
+            {"guildId": guild_id},
+            {
+                "$set": fields,
                 "$inc": {"version": 1},
                 "$setOnInsert": {"guildId": guild_id},
             },

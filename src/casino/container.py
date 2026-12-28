@@ -242,6 +242,7 @@ class ContainerFactory:
             clock,
             uow,
             reward_usd=Decimal(settings.invite_reward_usd),
+            enabled=settings.enable_invite_event,
         )
         games = GameService(
             games_repo,

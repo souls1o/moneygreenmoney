@@ -42,6 +42,8 @@ class InvitesCog(commands.Cog):
         self._settle_task: asyncio.Task[None] | None = None
 
     async def cog_load(self) -> None:
+        if not self._container.invites.enabled:
+            return
         self._settle_task = asyncio.create_task(self._settle_loop(), name="invite-settle")
 
     async def cog_unload(self) -> None:
@@ -58,30 +60,35 @@ class InvitesCog(commands.Cog):
             raise InviteError("Use `/invites` in the server.")
         await self._container.rate_limits.enforce(f"invites:{interaction.user.id}")
         with LogContext.bind(userId=str(interaction.user.id), guildId=str(interaction.guild.id)):
-            try:
-                await self._settle_inviter(interaction.guild, str(interaction.user.id))
-            except Exception:
-                self._logger.exception(
-                    "invite_command_settle_failed",
-                    guildId=str(interaction.guild.id),
-                    userId=str(interaction.user.id),
-                )
+            if self._container.invites.enabled:
+                try:
+                    await self._settle_inviter(interaction.guild, str(interaction.user.id))
+                except Exception:
+                    self._logger.exception(
+                        "invite_command_settle_failed",
+                        guildId=str(interaction.guild.id),
+                        userId=str(interaction.user.id),
+                    )
             stats = await self._container.invites.stats(str(interaction.guild.id), str(interaction.user.id))
             config = await self._container.guild_configs.get(str(interaction.guild.id))
             panel = self._embeds.invites(
                 interaction.user,
                 stats,
                 member_role_configured=bool(config.member_role_id),
+                event_active=self._container.invites.enabled,
             )
             await send_panel(interaction, panel, ephemeral=True)
             panel.stop()
-            asyncio.create_task(
-                self._background_settle(interaction.guild),
-                name=f"invite-settle-{interaction.guild.id}",
-            )
+            if self._container.invites.enabled:
+                asyncio.create_task(
+                    self._background_settle(interaction.guild),
+                    name=f"invite-settle-{interaction.guild.id}",
+                )
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
+        if not self._container.invites.enabled:
+            return
         for guild in self.bot.guilds:
             self._ready.discard(guild.id)
             try:
@@ -98,7 +105,7 @@ class InvitesCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_invite_create(self, invite: discord.Invite) -> None:
-        if invite.guild is None:
+        if not self._container.invites.enabled or invite.guild is None:
             return
         async with self._guild_lock(invite.guild.id):
             await self._ensure_cache(invite.guild)
@@ -111,7 +118,7 @@ class InvitesCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_invite_delete(self, invite: discord.Invite) -> None:
-        if invite.guild is None:
+        if not self._container.invites.enabled or invite.guild is None:
             return
         async with self._guild_lock(invite.guild.id):
             await self._ensure_cache(invite.guild)
@@ -128,7 +135,7 @@ class InvitesCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
-        if member.bot:
+        if member.bot or not self._container.invites.enabled:
             return
         guild = member.guild
         self._forget_missing_member(guild.id, member.id)
@@ -142,18 +149,22 @@ class InvitesCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
-        if after.bot:
+        if after.bot or not self._container.invites.enabled:
             return
         await self._credit_if_verified(after)
 
     @commands.Cog.listener()
     async def on_interaction(self, interaction: discord.Interaction) -> None:
+        if not self._container.invites.enabled:
+            return
         if interaction.guild is None or not isinstance(interaction.user, discord.Member):
             return
         await self._credit_if_verified(interaction.user)
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
+        if not self._container.invites.enabled:
+            return
         if message.guild is None or message.author.bot:
             return
         member = message.author if isinstance(message.author, discord.Member) else message.guild.get_member(message.author.id)

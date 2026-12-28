@@ -720,7 +720,7 @@ class ComponentRouterCog(commands.Cog):
             self._embeds,
             owner_id=owner_id,
             category=category,
-            admin=can_see_admin_help(interaction, self._container),
+            admin=await can_see_admin_help(interaction, self._container),
         )
         await interaction.edit_original_response(**panel.edit_kwargs())
         panel.stop()

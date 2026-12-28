@@ -9,6 +9,7 @@ from casino.discord_bot.presentation.builder import CasinoPanel
 from casino.discord_bot.presentation.config_view import build_admin_config
 from casino.discord_bot.presentation.embeds import EmbedFactory
 from casino.discord_bot.presentation.interactions import ack, send_panel
+from casino.discord_bot.staff import can_use_staff_command, require_staff_command
 from casino.domain.enums import GameType, GuildConfigSlot, UserRole
 from casino.domain.invite import parse_discord_ids
 from casino.domain.records import UserRecord
@@ -21,7 +22,7 @@ class AdminCog(commands.Cog):
     admin = app_commands.Group(
         name="admin",
         description="House administration",
-        default_permissions=discord.Permissions(administrator=True),
+        default_permissions=None,
         allowed_installs=app_commands.AppInstallationType(guild=True, user=False),
         allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=False, private_channel=False),
     )
@@ -36,14 +37,11 @@ class AdminCog(commands.Cog):
             return [role.id for role in interaction.user.roles]
         return []
 
-    async def _guard(self, interaction: discord.Interaction) -> None:
-        self._container.permissions.require_admin(interaction.user.id, self._role_ids(interaction))
+    async def _guard(self, interaction: discord.Interaction, command: str) -> None:
+        await require_staff_command(interaction, self._container, command)
 
-    def _can_manage_house(self, interaction: discord.Interaction, role_ids: list[int]) -> bool:
-        member = interaction.user
-        if isinstance(member, discord.Member) and member.guild_permissions.administrator:
-            return True
-        return self._container.permissions.is_admin(member.id, role_ids)
+    async def _can_manage_house(self, interaction: discord.Interaction) -> bool:
+        return await can_use_staff_command(interaction, self._container, "reset_housestats")
 
     @admin.command(name="credit", description="Credit SOL to a player")
     @app_commands.describe(member="Player", amount_sol="SOL amount", reason="Ledger reason")
@@ -55,7 +53,7 @@ class AdminCog(commands.Cog):
         reason: str,
     ) -> None:
         await ack(interaction)
-        await self._guard(interaction)
+        await self._guard(interaction, "admin:credit")
         with LogContext.bind(userId=str(member.id)):
             user = await self._container.admin.adjust(
                 target_discord_id=str(member.id),
@@ -82,7 +80,7 @@ class AdminCog(commands.Cog):
         reason: str,
     ) -> None:
         await ack(interaction)
-        await self._guard(interaction)
+        await self._guard(interaction, "admin:debit")
         with LogContext.bind(userId=str(member.id)):
             user = await self._container.admin.adjust(
                 target_discord_id=str(member.id),
@@ -103,7 +101,7 @@ class AdminCog(commands.Cog):
     @app_commands.describe(game_id="Coinflip game ID")
     async def cancel(self, interaction: discord.Interaction, game_id: str) -> None:
         await ack(interaction)
-        await self._guard(interaction)
+        await self._guard(interaction, "admin:cancel")
         await self._container.admin.cancel_game(game_id.strip(), str(interaction.user.id))
         await send_panel(
             interaction,
@@ -113,7 +111,7 @@ class AdminCog(commands.Cog):
     @admin.command(name="expire", description="Auto-flip full tables that have waited an hour")
     async def expire(self, interaction: discord.Interaction) -> None:
         await ack(interaction)
-        await self._guard(interaction)
+        await self._guard(interaction, "admin:expire")
         count = await self._container.admin.expire_games()
         await send_panel(
             interaction,
@@ -124,7 +122,7 @@ class AdminCog(commands.Cog):
     @app_commands.describe(member="Player to remove from this week's race. Works even if they left the server.")
     async def remove_weekly(self, interaction: discord.Interaction, member: discord.User) -> None:
         await ack(interaction)
-        await self._guard(interaction)
+        await self._guard(interaction, "admin:remove-weekly")
         if interaction.guild_id is None:
             await send_panel(interaction, self._embeds.error("Use this command in a server."))
             return
@@ -160,7 +158,10 @@ class AdminCog(commands.Cog):
         members: str,
     ) -> None:
         await ack(interaction)
-        await self._guard(interaction)
+        await self._guard(interaction, "admin:fix-invites")
+        if not self._container.invites.enabled:
+            await send_panel(interaction, self._embeds.error("The invite event has ended."))
+            return
         if interaction.guild is None:
             await send_panel(interaction, self._embeds.error("Use this command in a server."))
             return
@@ -245,7 +246,7 @@ class AdminCog(commands.Cog):
     @admin.command(name="house", description="Show house treasury")
     async def house(self, interaction: discord.Interaction) -> None:
         await ack(interaction)
-        await self._guard(interaction)
+        await self._guard(interaction, "admin:house")
         treasury = await self._container.admin.house_treasury()
         await send_panel(
             interaction,
@@ -257,12 +258,11 @@ class AdminCog(commands.Cog):
 
     @app_commands.command(name="check_balance", description="Check a member's casino balance")
     @app_commands.describe(member="Member whose balance to inspect")
-    @app_commands.default_permissions(administrator=True)
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     async def check_balance(self, interaction: discord.Interaction, member: discord.Member) -> None:
         await ack(interaction)
-        await self._guard(interaction)
+        await self._guard(interaction, "check_balance")
         with LogContext.bind(userId=str(member.id)):
             user = await self._container.users.get(str(member.id))
             quote = await self._container.price.get_quote(allow_stale=True)
@@ -283,13 +283,12 @@ class AdminCog(commands.Cog):
         description="Scan a member's deposit address and credit any missed on-chain deposit",
     )
     @app_commands.describe(member="Member who deposited but was not credited")
-    @app_commands.default_permissions(administrator=True)
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     async def credit_deposit(self, interaction: discord.Interaction, member: discord.Member) -> None:
         await ack(interaction)
         try:
-            await self._guard(interaction)
+            await self._guard(interaction, "credit_deposit")
             with LogContext.bind(userId=str(member.id)):
                 user = await self._container.users.get_or_create(str(member.id))
                 credited = await self._container.deposits.reconcile_user(user.discord_id)
@@ -334,13 +333,12 @@ class AdminCog(commands.Cog):
         description="Pay an already-debited withdrawal from the super wallet if it never landed on-chain",
     )
     @app_commands.describe(member="Member who was debited but did not receive SOL")
-    @app_commands.default_permissions(administrator=True)
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     async def complete_withdrawal(self, interaction: discord.Interaction, member: discord.Member) -> None:
         await ack(interaction)
         try:
-            await self._guard(interaction)
+            await self._guard(interaction, "complete_withdrawal")
             with LogContext.bind(userId=str(member.id)):
                 result = await self._container.withdrawals.complete_unconfirmed(str(member.id))
                 await send_panel(
@@ -367,23 +365,36 @@ class AdminCog(commands.Cog):
     async def housestats(self, interaction: discord.Interaction) -> None:
         await ack(interaction)
         role_ids = self._role_ids(interaction)
-        self._container.permissions.require_house_stats_viewer(interaction.user.id, role_ids)
+        config = None
+        if interaction.guild_id is not None:
+            config = await self._container.guild_configs.get(str(interaction.guild_id))
+        administrator = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
+        if not (
+            self._container.permissions.can_view_house_stats(interaction.user.id, role_ids, config)
+            or self._container.permissions.can_use_staff_command(
+                interaction.user.id,
+                role_ids,
+                "housestats",
+                config,
+                administrator=administrator,
+            )
+        ):
+            self._container.permissions.require_house_stats_viewer(interaction.user.id, role_ids, config)
         report = await self._container.house_stats.snapshot()
         await send_panel(
             interaction,
             self._embeds.house_stats(
                 report,
-                actions=self._can_manage_house(interaction, role_ids),
+                actions=await self._can_manage_house(interaction),
             ),
         )
 
     @app_commands.command(name="reset_housestats", description="Reset house stats windows and lifetime fees")
-    @app_commands.default_permissions(administrator=True)
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     async def reset_housestats(self, interaction: discord.Interaction) -> None:
         await ack(interaction)
-        await self._guard(interaction)
+        await self._guard(interaction, "reset_housestats")
         await self._container.admin.reset_house_stats(str(interaction.user.id))
         await send_panel(
             interaction,
@@ -394,12 +405,11 @@ class AdminCog(commands.Cog):
         )
 
     @app_commands.command(name="clear_housebal", description="Set the house book SOL balance to zero")
-    @app_commands.default_permissions(administrator=True)
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     async def clear_housebal(self, interaction: discord.Interaction) -> None:
         await ack(interaction)
-        await self._guard(interaction)
+        await self._guard(interaction, "clear_housebal")
         treasury = await self._container.admin.clear_house_balance(str(interaction.user.id))
         await send_panel(
             interaction,
@@ -413,7 +423,7 @@ class AdminCog(commands.Cog):
     @app_commands.describe(amount_sol="SOL amount to add to reserves")
     async def fund_house(self, interaction: discord.Interaction, amount_sol: str) -> None:
         await ack(interaction)
-        await self._guard(interaction)
+        await self._guard(interaction, "admin:fund-house")
         treasury = await self._container.admin.fund_house(
             SolAmount.parse(amount_sol),
             str(interaction.user.id),
@@ -429,7 +439,7 @@ class AdminCog(commands.Cog):
     @admin.command(name="config", description="Set lobby, outcomes, roles, PF, and admin alert channels")
     async def config(self, interaction: discord.Interaction) -> None:
         await ack(interaction)
-        await self._guard(interaction)
+        await self._guard(interaction, "admin:config")
         if interaction.guild_id is None:
             await send_panel(interaction, self._embeds.error("Use this command in a server."))
             return
@@ -476,7 +486,7 @@ class AdminCog(commands.Cog):
         channel: discord.TextChannel | None = None,
     ) -> None:
         await ack(interaction)
-        await self._guard(interaction)
+        await self._guard(interaction, "admin:post")
         if interaction.guild is None:
             await send_panel(interaction, self._embeds.error("Use this command in a server."))
             return
@@ -716,7 +726,7 @@ class AdminCog(commands.Cog):
         role: app_commands.Choice[str],
     ) -> None:
         await ack(interaction)
-        await self._guard(interaction)
+        await self._guard(interaction, "admin:grant-role")
         updated = await self._container.admin.grant_role(str(member.id), UserRole(role.value))
         await send_panel(
             interaction,

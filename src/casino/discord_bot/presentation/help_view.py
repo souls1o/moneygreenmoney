@@ -51,12 +51,10 @@ def build_help_panel(
     return builder.build()
 
 
-def can_see_admin_help(interaction: discord.Interaction, container: AppContainer) -> bool:
-    member = interaction.user
-    role_ids = [role.id for role in member.roles] if isinstance(member, discord.Member) else []
-    if isinstance(member, discord.Member) and member.guild_permissions.administrator:
-        return True
-    return container.permissions.can_view_house_stats(member.id, role_ids)
+async def can_see_admin_help(interaction: discord.Interaction, container: AppContainer) -> bool:
+    from casino.discord_bot.staff import can_see_staff_help
+
+    return await can_see_staff_help(interaction, container)
 
 
 class HelpCategorySelect(discord.ui.Select):
@@ -143,7 +141,7 @@ def _help_body(embeds: EmbedFactory, category: str, *, admin: bool) -> tuple[str
                 "`/profile [member]` — casino stats and game history.\n"
                 "`/affiliate [member]` — view affiliate stats, or lock a referrer. The lock cannot be changed. "
                 "House-game bets pay a cut of expected edge. Blackjack and video poker also pay for that hand's mistakes.\n"
-                "`/invites` — valid invites and invite payouts. Share your own Discord invite; joins through it count after verification.\n"
+                "`/invites` — past invite payouts. The invite event has ended, so new joins are not tracked or paid.\n"
                 "`/weekly` — your place in the weekly wager race, with 2 spots ahead and 2 spots behind.\n"
                 "`/rain <amount> <duration>` — start a rain. Joiners need 10% wager and deposit after it starts, "
                 "plus the required status.\n\n"
@@ -161,7 +159,7 @@ def _help_body(embeds: EmbedFactory, category: str, *, admin: bool) -> tuple[str
                 "`/admin fix-invites <inviter> <members>` — paste everyone Discord shows as joined by that inviter. Missing verified invites are credited.\n"
                 "`/admin house` — show house treasury.\n"
                 "`/admin fund-house` — add SOL to house reserves.\n"
-                "`/admin config` — set lobby, outcomes, roles, PF, and alert channels.\n"
+                "`/admin config` — set lobby, outcomes, Admin/Support roles, staff commands, PF, and alert channels.\n"
                 "`/admin post` — send casino embeds to a channel.\n"
                 "`/admin grant-role` — grant founder or moderator.\n"
                 "`/check_balance` — inspect a member's casino balance.\n"

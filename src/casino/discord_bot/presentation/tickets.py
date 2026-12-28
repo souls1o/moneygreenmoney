@@ -82,7 +82,7 @@ class TicketPresenter:
 
     def is_staff(self, member: discord.Member, config: GuildConfigRecord) -> bool:
         role_ids = [role.id for role in member.roles]
-        if self._container.permissions.is_admin(member.id, role_ids):
+        if self._container.permissions.is_admin(member.id, role_ids, config):
             return True
         if member.guild_permissions.administrator:
             return True

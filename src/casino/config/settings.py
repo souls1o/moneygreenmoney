@@ -58,6 +58,7 @@ class Settings(BaseSettings):
     enable_withdrawals: bool = False
     enable_deposit_monitor: bool = True
     enable_deposit_stream: bool = True
+    enable_invite_event: bool = False
 
     log_level: str = "INFO"
     log_json: bool = False

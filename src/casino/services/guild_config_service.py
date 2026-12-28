@@ -81,6 +81,27 @@ class GuildConfigService:
         self._logger.info("wager_race_prizes_updated", guildId=guild_id)
         return config
 
+    async def set_staff_commands(
+        self,
+        guild_id: str,
+        *,
+        admin_commands: list[str] | None = None,
+        support_commands: list[str] | None = None,
+    ) -> GuildConfigRecord:
+        config = await self._configs.set_staff_commands(
+            guild_id,
+            admin_commands=admin_commands,
+            support_commands=support_commands,
+            now=self._clock.now(),
+        )
+        self._logger.info(
+            "guild_staff_commands_updated",
+            guildId=guild_id,
+            adminCommands=admin_commands,
+            supportCommands=support_commands,
+        )
+        return config
+
     async def set_wager_race_message(self, guild_id: str, message_id: str) -> GuildConfigRecord:
         config = await self._configs.set_wager_race_message(guild_id, message_id, self._clock.now())
         self._logger.info("wager_race_panel_stored", guildId=guild_id, messageId=message_id)

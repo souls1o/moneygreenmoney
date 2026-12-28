@@ -36,8 +36,17 @@ from casino.domain.records import (
     UserRecord,
 )
 from casino.domain.invite import InviteJoinRecord, InviteJoinStatus, InviteLinkRecord
+from casino.domain.staff import normalize_staff_commands
 from casino.repositories.base import MongoRepository
 from casino.utils.clock import DateTimeNormalizer
+
+
+def _command_list(raw: object) -> list[str] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        return None
+    return normalize_staff_commands([str(item) for item in raw])
 
 
 class DocumentMapper:
@@ -462,6 +471,9 @@ class DocumentMapper:
             "supportChannelId": config.support_channel_id,
             "supportCategoryId": config.support_category_id,
             "supportRoleId": config.support_role_id,
+            "adminRoleId": config.admin_role_id,
+            "adminCommands": config.admin_commands,
+            "supportCommands": config.support_commands,
             "supportLogsChannelId": config.support_logs_channel_id,
             "supportMessageId": config.support_message_id,
             "provablyFairMessageId": config.provably_fair_message_id,
@@ -510,6 +522,9 @@ class DocumentMapper:
             support_channel_id=document.get("supportChannelId"),
             support_category_id=document.get("supportCategoryId"),
             support_role_id=document.get("supportRoleId"),
+            admin_role_id=document.get("adminRoleId"),
+            admin_commands=_command_list(document.get("adminCommands")),
+            support_commands=_command_list(document.get("supportCommands")),
             support_logs_channel_id=document.get("supportLogsChannelId"),
             support_message_id=document.get("supportMessageId"),
             provably_fair_message_id=document.get("provablyFairMessageId"),

@@ -37,6 +37,7 @@ class InviteService:
         clock: Clock,
         unit_of_work: UnitOfWorkFactory,
         reward_usd: Decimal = INVITE_REWARD_USD,
+        enabled: bool = True,
     ) -> None:
         self._invites = invites
         self._users = users
@@ -46,7 +47,12 @@ class InviteService:
         self._clock = clock
         self._uow = unit_of_work
         self._reward_usd = reward_usd
+        self._enabled = enabled
         self._logger = get_logger("casino.invite")
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
 
     @property
     def reward_usd(self) -> Decimal:
@@ -99,6 +105,8 @@ class InviteService:
         *,
         bot_user_id: str | None = None,
     ) -> InviteJoinRecord | None:
+        if not self._enabled:
+            return None
         if not invite_code or is_house_seat(invitee_id):
             return None
         existing = await self._invites.find_join(guild_id, invitee_id)
@@ -145,6 +153,8 @@ class InviteService:
         *,
         verified: bool,
     ) -> InviteJoinRecord:
+        if not self._enabled:
+            raise InviteError("The invite event has ended.")
         if is_house_seat(inviter_id) or is_house_seat(invitee_id):
             raise InviteError("The house cannot be used for invite repairs.")
         if inviter_id == invitee_id:
@@ -189,6 +199,8 @@ class InviteService:
         return join
 
     async def on_verified(self, guild_id: str, invitee_id: str) -> InviteJoinRecord | None:
+        if not self._enabled:
+            return None
         join = await self._invites.find_join(guild_id, invitee_id)
         if join is None:
             return None
@@ -205,6 +217,8 @@ class InviteService:
         return await self._pay(join)
 
     async def retry_unpaid(self, guild_id: str) -> list[InviteJoinRecord]:
+        if not self._enabled:
+            return []
         paid: list[InviteJoinRecord] = []
         for join in await self._invites.list_pending(guild_id):
             if join.verified_at is None:

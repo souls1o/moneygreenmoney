@@ -10,6 +10,7 @@ from casino.container import AppContainer
 from casino.discord_bot.presentation.embeds import EmbedFactory
 from casino.discord_bot.presentation.errors import DiscordErrorPresenter
 from casino.discord_bot.presentation.interactions import ack, send_panel
+from casino.discord_bot.staff import can_use_staff_command
 from casino.domain.rain import parse_rain_requirement_usd
 from casino.logging.logger import LogContext, get_logger
 
@@ -39,7 +40,7 @@ class RainCog(commands.Cog):
             interaction,
             amount=amount,
             duration=duration,
-            waive_minimum=self._can_waive_minimum(interaction),
+            waive_minimum=await can_use_staff_command(interaction, self._container, "admin_rain"),
         )
 
     @app_commands.command(
@@ -52,7 +53,6 @@ class RainCog(commands.Cog):
         deposit_requirement="USD that joiners must deposit after this rain starts",
         duration="How long the rain stays open (10s to 7d). Examples: 30s, 5m, 2h, 1d",
     )
-    @app_commands.default_permissions(administrator=True)
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     async def admin_rain(
@@ -64,10 +64,10 @@ class RainCog(commands.Cog):
         duration: str,
     ) -> None:
         await ack(interaction)
-        if not self._can_waive_minimum(interaction):
+        if not await can_use_staff_command(interaction, self._container, "admin_rain"):
             await send_panel(
                 interaction,
-                self._embeds.error("Only admins can start an admin rain."),
+                self._embeds.error("You do not have permission to use this command."),
                 ephemeral=True,
             )
             return
@@ -146,11 +146,3 @@ class RainCog(commands.Cog):
                         pass
                 await interaction.followup.send(**self._errors.panel_for(exc).send_kwargs(ephemeral=True))
 
-    def _can_waive_minimum(self, interaction: discord.Interaction) -> bool:
-        member = interaction.user
-        if not isinstance(member, discord.Member):
-            return False
-        if member.guild_permissions.administrator:
-            return True
-        role_ids = [role.id for role in member.roles]
-        return self._container.permissions.is_admin(member.id, role_ids)
