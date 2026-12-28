@@ -508,6 +508,14 @@ class GameRecord:
             return self.bet_amount_usd
         return self.bet_amount_fiat
 
+    def player_stake_usd(self, player_id: str) -> Decimal:
+        stake = self.stake_usd()
+        original = self.bet_amount_lamports
+        actual = self.wager_for(player_id).lamports
+        if original <= 0 or actual <= 0 or actual == original:
+            return stake
+        return stake * Decimal(actual) / Decimal(original)
+
     def wager_for(self, player_id: str) -> SolAmount:
         stored = self.player_wager_lamports.get(player_id)
         if stored is None:
@@ -523,11 +531,12 @@ class GameRecord:
         return bool(message_id or private_id)
 
     def player_profit_fiat(self, player_id: str) -> Decimal:
-        stake = self.stake_usd()
+        stake = self.player_stake_usd(player_id)
         if not self.winner_ids:
             return Decimal("0")
         if (
-            self.is_limbo()
+            self.is_blackjack()
+            or self.is_limbo()
             or self.is_mines()
             or self.is_jackpot()
             or self.is_baccarat()

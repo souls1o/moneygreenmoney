@@ -277,6 +277,10 @@ async def test_double_debits_extra_and_stands() -> None:
     assert resolved.blackjack_player_hands[0].doubled is True
     assert len(resolved.blackjack_player_hands[0].cards) == 3
     assert harness.users_repo.users["1"].sol_balance_lamports == 10_000_000_000 - 100_000_000 + 200_000_000
+    stats = await harness.service.profile_stats("1")
+    assert stats.wagered_usd == Decimal("10")
+    assert resolved.player_stake_usd("1") == Decimal("10")
+    assert resolved.player_profit_fiat("1") == Decimal("10")
 
 
 @pytest.mark.asyncio

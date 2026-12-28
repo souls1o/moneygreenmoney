@@ -49,6 +49,34 @@ def _completed(
     )
 
 
+def test_blackjack_double_counts_the_extra_wager() -> None:
+    game = GameRecord(
+        game_id="bj1",
+        status=GameStatus.COMPLETED,
+        creator_id="1",
+        bet_amount_lamports=50_000_000,
+        currency="USD",
+        bet_amount_fiat=Decimal("5"),
+        bet_amount_usd=Decimal("5"),
+        player_wager_lamports={"1": 100_000_000, HOUSE_USER_ID: 100_000_000},
+        game_type=GameType.BLACKJACK,
+        heads_ids=["1"],
+        house_seat_ids=[HOUSE_USER_ID],
+        winner_ids=[HOUSE_USER_ID],
+        winner_id=HOUSE_USER_ID,
+        winner_payout_lamports=0,
+        resolved_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    assert game.stake_usd() == Decimal("5")
+    assert game.player_stake_usd("1") == Decimal("10")
+    assert game.player_profit_fiat("1") == Decimal("-10")
+    game.winner_ids = ["1"]
+    game.winner_id = "1"
+    game.winner_payout_lamports = 200_000_000
+    game.per_winner_payout_lamports = 200_000_000
+    assert game.player_profit_fiat("1") == Decimal("10")
+
+
 def test_player_profit_is_payout_minus_stake_after_fee() -> None:
     game = _completed(
         game_id="g1",
@@ -103,6 +131,8 @@ def test_history_line_format() -> None:
         resolved_at=datetime(2026, 1, 4, tzinfo=UTC),
         fee=Decimal("0"),
     )
+    blackjack.winner_payout_lamports = 100_000_000
+    blackjack.per_winner_payout_lamports = 100_000_000
     limbo = _completed(
         game_id="lb1",
         winners=["1"],

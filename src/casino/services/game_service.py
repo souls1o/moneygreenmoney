@@ -969,7 +969,7 @@ class GameService:
         wins = 0
         counts: dict[str, int] = {}
         for game in games:
-            wagered_usd += game.stake_usd()
+            wagered_usd += game.player_stake_usd(discord_id)
             wagered_lamports += game.wager_for(discord_id).lamports
             profit_usd += game.player_profit_fiat(discord_id)
             profit_lamports += game.player_profit_lamports(discord_id)
