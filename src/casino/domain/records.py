@@ -88,6 +88,7 @@ class UserRecord:
     referred_wagered_lamports: int = 0
     affiliate_earned_lamports: int = 0
     affiliate_earned_usd: Decimal = Decimal("0")
+    paid_wager_rank_ids: list[str] = field(default_factory=list)
     investor_shares: int = 0
     fair_client_seed: str = ""
     next_server_seed: str = ""
@@ -1037,6 +1038,7 @@ class TimeframeStats:
     wager_race_lamports: int = 0
     invite_lamports: int = 0
     affiliate_lamports: int = 0
+    rank_reward_lamports: int = 0
 
 
 @dataclass(frozen=True, slots=True)

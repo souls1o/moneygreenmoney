@@ -45,3 +45,34 @@ def upsert_wager_rank(ranks: list[WagerRank], role_id: str, wager_usd: Decimal) 
 
 def remove_wager_rank(ranks: list[WagerRank], role_id: str) -> list[WagerRank]:
     return [rank for rank in ranks if rank.role_id != role_id]
+
+
+def wager_rank_reward_rate(wager_usd: Decimal) -> Decimal:
+    if wager_usd <= Decimal("50"):
+        return Decimal("0.01")
+    if wager_usd <= Decimal("500"):
+        return Decimal("0.0075")
+    if wager_usd <= Decimal("3000"):
+        return Decimal("0.005")
+    return Decimal("0.0025")
+
+
+def wager_rank_reward_usd(rank: WagerRank) -> Decimal:
+    return (rank.wager_usd * wager_rank_reward_rate(rank.wager_usd)).quantize(Decimal("0.01"))
+
+
+def earned_wager_ranks(
+    ranks: list[WagerRank] | tuple[WagerRank, ...],
+    total_wagered_usd: Decimal,
+) -> tuple[WagerRank, ...]:
+    return tuple(rank for rank in sorted_wager_ranks(ranks) if total_wagered_usd >= rank.wager_usd)
+
+
+def next_wager_rank(
+    ranks: list[WagerRank] | tuple[WagerRank, ...],
+    total_wagered_usd: Decimal,
+) -> WagerRank | None:
+    for rank in sorted_wager_ranks(ranks):
+        if total_wagered_usd < rank.wager_usd:
+            return rank
+    return None

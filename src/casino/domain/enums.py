@@ -59,6 +59,7 @@ class TransactionType(StrEnum):
     DIVEST = "divest"
     WAGER_RACE = "wager_race"
     INVITE = "invite"
+    WAGER_RANK = "wager_rank"
 
 
 class TransactionStatus(StrEnum):
@@ -83,6 +84,7 @@ class LedgerEntryType(StrEnum):
     DIVEST = "divest"
     WAGER_RACE = "wager_race"
     INVITE = "invite"
+    WAGER_RANK = "wager_rank"
 
 
 class UserRole(StrEnum):

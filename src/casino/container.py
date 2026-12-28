@@ -52,6 +52,7 @@ from casino.services.user_service import UserService
 from casino.services.validation_service import ValidationService
 from casino.services.verification_service import VerificationService
 from casino.services.wager_race_service import WagerRaceService
+from casino.services.wager_rank_reward_service import WagerRankRewardService
 from casino.services.withdrawal_service import WithdrawalService
 from casino.solana_client.addresses import SolanaAddressValidator
 from casino.solana_client.deposit_parser import SolanaDepositParser
@@ -104,6 +105,7 @@ class AppContainer:
     jackpots: JackpotService
     baccarat: BaccaratService
     wager_races: WagerRaceService
+    rank_rewards: WagerRankRewardService
     tickets: TicketService
     tips: TipService
     workers: WorkerScheduler
@@ -275,6 +277,16 @@ class ContainerFactory:
             uow,
         )
         games._wager_races = wager_races
+        rank_rewards = WagerRankRewardService(
+            users,
+            users_repo,
+            guild_configs,
+            balances,
+            price,
+            math,
+            clock,
+            uow,
+        )
         verification = VerificationService(clock)
         house_stats = HouseStatsService(
             games_repo,
@@ -436,6 +448,7 @@ class ContainerFactory:
             jackpots=jackpots,
             baccarat=baccarat,
             wager_races=wager_races,
+            rank_rewards=rank_rewards,
             tickets=tickets,
             tips=tips,
             workers=workers,

@@ -72,6 +72,7 @@ class HouseStatsCalculator:
         invites: Sequence[InviteJoinRecord] = (),
         affiliates: Sequence[TransactionRecord] = (),
         invite_payouts: Sequence[TransactionRecord] = (),
+        rank_rewards: Sequence[TransactionRecord] = (),
     ) -> HouseStatsReport:
         aware_now = self._require_utc(now)
         pool = treasury.pool_shares()
@@ -99,6 +100,7 @@ class HouseStatsCalculator:
                     invites=invites,
                     affiliates=affiliates,
                     invite_payouts=invite_payouts,
+                    rank_rewards=rank_rewards,
                 )
                 for window in windows
             ),
@@ -121,6 +123,7 @@ class HouseStatsCalculator:
         invites: Sequence[InviteJoinRecord] = (),
         affiliates: Sequence[TransactionRecord] = (),
         invite_payouts: Sequence[TransactionRecord] = (),
+        rank_rewards: Sequence[TransactionRecord] = (),
     ) -> TimeframeStats:
         since = None if window.delta is None else now - window.delta
         selected = [game for game in games if self._in_window(game, since=since, now=now)]
@@ -202,6 +205,16 @@ class HouseStatsCalculator:
                 continue
             affiliate_lamports += int(payout.amount_lamports)
             house_net -= int(payout.amount_lamports)
+        rank_reward_lamports = 0
+        for payout in rank_rewards:
+            if payout.user_id in {None, HOUSE_USER_ID}:
+                continue
+            if payout.type is not TransactionType.WAGER_RANK:
+                continue
+            if not self._tx_in_window(payout, since=since, now=now):
+                continue
+            rank_reward_lamports += int(payout.amount_lamports)
+            house_net -= int(payout.amount_lamports)
         deposits_usd = Decimal("0")
         withdrawals_usd = Decimal("0")
         for tx in transactions:
@@ -232,6 +245,7 @@ class HouseStatsCalculator:
             wager_race_lamports=wager_race_lamports,
             invite_lamports=invite_lamports,
             affiliate_lamports=affiliate_lamports,
+            rank_reward_lamports=rank_reward_lamports,
         )
 
     def _in_window(self, game: GameRecord, *, since: datetime | None, now: datetime) -> bool:
@@ -329,9 +343,11 @@ class HouseStatsService:
             invites = await self._invites.list_paid_since(treasury.stats_reset_at)
         affiliates: list[TransactionRecord] = []
         invite_payouts: list[TransactionRecord] = []
+        rank_rewards: list[TransactionRecord] = []
         if self._transactions is not None:
             affiliates = await self._transactions.list_affiliate_payouts_since(treasury.stats_reset_at)
             invite_payouts = await self._transactions.list_invite_payouts_since(treasury.stats_reset_at)
+            rank_rewards = await self._transactions.list_wager_rank_payouts_since(treasury.stats_reset_at)
         quote = await self._prices.get_quote(allow_stale=True)
         return self._calculator.report(
             games=games,
@@ -347,6 +363,7 @@ class HouseStatsService:
             invites=invites,
             affiliates=affiliates,
             invite_payouts=invite_payouts,
+            rank_rewards=rank_rewards,
         )
 
     async def _super_wallet_balance(self) -> int:

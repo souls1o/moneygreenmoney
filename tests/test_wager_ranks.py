@@ -9,6 +9,8 @@ from casino.domain.wager_ranks import (
     remove_wager_rank,
     upsert_wager_rank,
     wager_rank_for,
+    wager_rank_reward_rate,
+    wager_rank_reward_usd,
 )
 from casino.errors import ValidationError
 from casino.repositories.mappers import DocumentMapper
@@ -107,4 +109,47 @@ def test_admin_config_wager_ranks_section() -> None:
     assert "Add a wager rank role" in labels
     assert "Remove a wager rank" in labels
     assert "Sync ranks" in buttons
+    panel.stop()
+
+
+def test_wager_rank_reward_rates_and_amounts() -> None:
+    assert wager_rank_reward_rate(Decimal("10")) == Decimal("0.01")
+    assert wager_rank_reward_rate(Decimal("50")) == Decimal("0.01")
+    assert wager_rank_reward_rate(Decimal("100")) == Decimal("0.0075")
+    assert wager_rank_reward_rate(Decimal("500")) == Decimal("0.0075")
+    assert wager_rank_reward_rate(Decimal("1000")) == Decimal("0.005")
+    assert wager_rank_reward_rate(Decimal("3000")) == Decimal("0.005")
+    assert wager_rank_reward_rate(Decimal("4500")) == Decimal("0.0025")
+    assert wager_rank_reward_usd(WagerRank("a", Decimal("10"))) == Decimal("0.10")
+    assert wager_rank_reward_usd(WagerRank("b", Decimal("100"))) == Decimal("0.75")
+    assert wager_rank_reward_usd(WagerRank("c", Decimal("1000"))) == Decimal("5.00")
+    assert wager_rank_reward_usd(WagerRank("d", Decimal("10500"))) == Decimal("26.25")
+
+
+def test_rank_panel_lists_requirement_and_reward() -> None:
+    factory = EmbedFactory(_Container())  # type: ignore[arg-type]
+
+    class _Member:
+        display_name = "Alice"
+        display_avatar = type("Avatar", (), {"url": "https://example.com/a.png"})()
+
+    panel = factory.wager_rank(
+        _Member(),  # type: ignore[arg-type]
+        wagered_usd=Decimal("120"),
+        ranks=[
+            WagerRank("11", Decimal("50")),
+            WagerRank("12", Decimal("100")),
+            WagerRank("13", Decimal("300")),
+        ],
+    )
+    text = _panel_text(panel)
+    assert "Rank · Alice" in text
+    assert "$120.00" in text
+    assert "<@&12>" in text
+    assert "$50.00" in text
+    assert "$0.50" in text
+    assert "$0.75" in text
+    assert "$2.25" in text
+    assert "Reached" in text
+    assert "Locked" in text
     panel.stop()

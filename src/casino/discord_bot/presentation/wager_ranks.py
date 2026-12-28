@@ -70,6 +70,18 @@ class WagerRankPresenter:
                     guildId=str(member.guild.id),
                     userId=str(member.id),
                 )
+            try:
+                await self._container.rank_rewards.pay_earned(
+                    str(member.guild.id),
+                    str(member.id),
+                    total_wagered_usd,
+                )
+            except Exception:
+                self._logger.exception(
+                    "wager_rank_reward_failed",
+                    guildId=str(member.guild.id),
+                    userId=str(member.id),
+                )
 
     async def strip_role(self, guild: discord.Guild, role_id: str) -> None:
         role = guild.get_role(int(role_id))

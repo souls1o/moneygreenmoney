@@ -84,6 +84,9 @@ class TransactionRepository(MongoRepository):
     async def list_invite_payouts_since(self, since: datetime | None = None) -> list[TransactionRecord]:
         return await self._list_player_payouts_since(TransactionType.INVITE, since)
 
+    async def list_wager_rank_payouts_since(self, since: datetime | None = None) -> list[TransactionRecord]:
+        return await self._list_player_payouts_since(TransactionType.WAGER_RANK, since)
+
     async def _list_player_payouts_since(
         self, tx_type: TransactionType, since: datetime | None = None
     ) -> list[TransactionRecord]:

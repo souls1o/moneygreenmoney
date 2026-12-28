@@ -165,6 +165,23 @@ class MemoryUserRepository:
         user.updated_at = now
         return self._clone(user)
 
+    async def claim_wager_rank_reward(self, discord_id: str, role_id: str, now: datetime, session=None) -> UserRecord | None:
+        user = self.users.get(discord_id)
+        if user is None or role_id in user.paid_wager_rank_ids:
+            return None
+        user.paid_wager_rank_ids.append(role_id)
+        user.updated_at = now
+        user.version += 1
+        return self._clone(user)
+
+    async def release_wager_rank_reward(self, discord_id: str, role_id: str, now: datetime, session=None) -> None:
+        user = self.users.get(discord_id)
+        if user is None:
+            return
+        user.paid_wager_rank_ids = [item for item in user.paid_wager_rank_ids if item != role_id]
+        user.updated_at = now
+        user.version += 1
+
     async def bind_referrer(self, discord_id: str, referrer_id: str, now: datetime, session=None) -> UserRecord | None:
         user = self.users.get(discord_id)
         if user is None or user.referred_by:
@@ -270,6 +287,7 @@ class MemoryUserRepository:
             referred_wagered_lamports=user.referred_wagered_lamports,
             affiliate_earned_lamports=user.affiliate_earned_lamports,
             affiliate_earned_usd=user.affiliate_earned_usd,
+            paid_wager_rank_ids=list(user.paid_wager_rank_ids),
             investor_shares=user.investor_shares,
             fair_client_seed=user.fair_client_seed,
             next_server_seed=user.next_server_seed,
@@ -670,6 +688,9 @@ class MemoryTransactionRepository:
 
     async def list_invite_payouts_since(self, since: datetime | None = None) -> list[TransactionRecord]:
         return await self._list_player_payouts_since(TransactionType.INVITE, since)
+
+    async def list_wager_rank_payouts_since(self, since: datetime | None = None) -> list[TransactionRecord]:
+        return await self._list_player_payouts_since(TransactionType.WAGER_RANK, since)
 
     async def _list_player_payouts_since(
         self, tx_type: TransactionType, since: datetime | None = None

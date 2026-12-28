@@ -266,6 +266,42 @@ class UserRepository(MongoRepository):
             listener(user)
         return user
 
+    async def claim_wager_rank_reward(
+        self,
+        discord_id: str,
+        role_id: str,
+        now: datetime,
+        session: AsyncIOMotorClientSession | None = None,
+    ) -> UserRecord | None:
+        document = await self.collection.find_one_and_update(
+            {"discordId": discord_id, "paidWagerRankIds": {"$ne": role_id}},
+            {
+                "$addToSet": {"paidWagerRankIds": role_id},
+                "$set": {"updatedAt": now},
+                "$inc": {"version": 1},
+            },
+            return_document=ReturnDocument.AFTER,
+            session=session,
+        )
+        return self._mapper.user_from_document(document) if document else None
+
+    async def release_wager_rank_reward(
+        self,
+        discord_id: str,
+        role_id: str,
+        now: datetime,
+        session: AsyncIOMotorClientSession | None = None,
+    ) -> None:
+        await self.collection.update_one(
+            {"discordId": discord_id},
+            {
+                "$pull": {"paidWagerRankIds": role_id},
+                "$set": {"updatedAt": now},
+                "$inc": {"version": 1},
+            },
+            session=session,
+        )
+
     async def bind_referrer(
         self,
         discord_id: str,

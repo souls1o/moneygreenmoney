@@ -139,6 +139,7 @@ def _help_body(embeds: EmbedFactory, category: str, *, admin: bool) -> tuple[str
             (
                 "`/help` — this command list.\n"
                 "`/profile [member]` — casino stats and game history.\n"
+                "`/rank [member]` — wager rank, amount wagered, and the reward for each rank.\n"
                 "`/affiliate [member]` — view affiliate stats, or lock a referrer. The lock cannot be changed. "
                 "House-game bets pay a cut of expected edge. Blackjack and video poker also pay for that hand's mistakes.\n"
                 "`/invites` — past invite payouts. The invite event has ended, so new joins are not tracked or paid.\n"

@@ -24,6 +24,7 @@ from casino.discord_bot.cogs.rocket import RocketCog
 from casino.discord_bot.cogs.tower import TowerCog
 from casino.discord_bot.cogs.target import TargetCog
 from casino.discord_bot.cogs.profile import ProfileCog
+from casino.discord_bot.cogs.rank import RankCog
 from casino.discord_bot.cogs.rain import RainCog
 from casino.discord_bot.cogs.settings import SettingsCog
 from casino.discord_bot.cogs.support import SupportCog
@@ -108,6 +109,7 @@ class CasinoBot(commands.Bot):
         await self.add_cog(HiloCog(self, self.container))
         await self.add_cog(VideoPokerCog(self, self.container))
         await self.add_cog(ProfileCog(self, self.container))
+        await self.add_cog(RankCog(self, self.container))
         await self.add_cog(AffiliateCog(self, self.container))
         await self.add_cog(InvitesCog(self, self.container))
         await self.add_cog(WeeklyCog(self, self.container))

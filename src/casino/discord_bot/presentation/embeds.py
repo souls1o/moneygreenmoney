@@ -1578,6 +1578,69 @@ class EmbedFactory:
             .build()
         )
 
+    def wager_rank(
+        self,
+        member: discord.abc.User,
+        *,
+        wagered_usd: Decimal,
+        ranks: list,
+        guild: discord.Guild | None = None,
+    ) -> CasinoPanel:
+        from casino.domain.wager_ranks import (
+            next_wager_rank,
+            sorted_wager_ranks,
+            wager_rank_for,
+            wager_rank_reward_rate,
+            wager_rank_reward_usd,
+        )
+
+        math = self._container.math
+        ordered = list(sorted_wager_ranks(ranks))
+        current = wager_rank_for(ordered, wagered_usd)
+        upcoming = next_wager_rank(ordered, wagered_usd)
+        current_text = self._wager_rank_name(current.role_id, guild) if current is not None else "Unranked"
+        wagered = math.format_fiat_symbol(wagered_usd, "USD")
+        if upcoming is None:
+            progress = "Highest rank reached." if ordered else "No ranks are configured yet."
+        else:
+            remaining = upcoming.wager_usd - wagered_usd
+            progress = (
+                f"{math.format_fiat_symbol(remaining, 'USD')} more to "
+                f"{self._wager_rank_name(upcoming.role_id, guild)}."
+            )
+        lines = []
+        for rank in ordered:
+            reached = wagered_usd >= rank.wager_usd
+            mark = "Reached" if reached else "Locked"
+            rate = (wager_rank_reward_rate(rank.wager_usd) * Decimal("100")).quantize(Decimal("0.01"))
+            lines.append(
+                f"{self._wager_rank_name(rank.role_id, guild)} · "
+                f"`{math.format_fiat_symbol(rank.wager_usd, 'USD')}` · "
+                f"reward `{math.format_fiat_symbol(wager_rank_reward_usd(rank), 'USD')}` "
+                f"({rate}%) · {mark}"
+            )
+        ladder = "\n".join(lines) if lines else "No ranks are configured yet."
+        panel = (
+            self.builder(f"Rank · {member.display_name}")
+            .thumbnail(member.display_avatar.url)
+            .field("Current rank", current_text)
+            .divider()
+            .field("Wagered", wagered)
+            .divider()
+            .field("Next rank", progress)
+            .divider()
+            .field("Ranks", ladder)
+            .build()
+        )
+        panel.allowed_mentions = discord.AllowedMentions(users=False, roles=False, everyone=False)
+        return panel
+
+    def _wager_rank_name(self, role_id: str, guild: discord.Guild | None) -> str:
+        role = guild.get_role(int(role_id)) if guild is not None else None
+        if role is not None:
+            return role.mention
+        return self._role(role_id)
+
     def affiliate(
         self,
         member: discord.abc.User,
@@ -2051,7 +2114,7 @@ class EmbedFactory:
             .divider()
             .field(
                 "Other",
-                "`/profile` · `/tip` · `/rain` · `/weekly` · `/affiliate`. "
+                "`/profile` · `/rank` · `/tip` · `/rain` · `/weekly` · `/affiliate`. "
             )
             .build()
         )
@@ -2305,7 +2368,8 @@ class EmbedFactory:
             "wager_ranks": (
                 "Pick a Discord role, then enter the lifetime wager amount that unlocks it. "
                 "Players keep only the highest rank they have reached. "
-                "Press **Sync ranks** after you finish adding roles so current players get theirs. "
+                "Press **Sync ranks** after you finish adding roles so current players get theirs and any unpaid rank rewards. "
+                "Rewards are 1% at $50 or less, 0.75% at $500 or less, 0.50% at $3,000 or less, and 0.25% above that. "
                 "The bot role must sit above these ranks and have Manage Roles."
             ),
             "support": "The support panel opens tickets in the ticket category. Staff use the support role. Closed tickets post to logs.",
@@ -2756,6 +2820,7 @@ class EmbedFactory:
             f"Wager race: {self._usd_then_sol(-window.wager_race_lamports, sol_price, signed=True)}\n"
             f"Invites: {self._usd_then_sol(-window.invite_lamports, sol_price, signed=True)}\n"
             f"Affiliates: {self._usd_then_sol(-window.affiliate_lamports, sol_price, signed=True)}\n"
+            f"Rank rewards: {self._usd_then_sol(-window.rank_reward_lamports, sol_price, signed=True)}\n"
             f"House net: {self._usd_then_sol(window.house_net_lamports, sol_price, signed=True)}"
         )
 

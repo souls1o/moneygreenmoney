@@ -33,6 +33,7 @@ def test_help_social_category_lists_invites() -> None:
     text = _panel_text(panel)
     assert "/invites" in text
     assert "/weekly" in text
+    assert "/rank" in text
     panel.stop()
 
 
