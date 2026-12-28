@@ -37,6 +37,7 @@ from casino.discord_bot.presentation.baccarat import BaccaratPresenter
 from casino.discord_bot.presentation.jackpot import JackpotPresenter
 from casino.discord_bot.presentation.public_logs import PublicLogPresenter
 from casino.discord_bot.presentation.wager_race import WagerRacePresenter
+from casino.discord_bot.presentation.wager_ranks import WagerRankPresenter
 from casino.discord_bot.presentation.rain import RainPresenter
 from casino.discord_bot.presentation.table import GameTablePresenter
 from casino.discord_bot.presentation.tickets import TicketPresenter
@@ -63,6 +64,8 @@ class CasinoBot(commands.Bot):
         self.jackpots = JackpotPresenter(self, container)
         self.baccarat_tables = BaccaratPresenter(self, container)
         self.wager_race = WagerRacePresenter(self, container)
+        self.wager_ranks = WagerRankPresenter(self, container)
+        container.user_repository.set_stats_listener(self.wager_ranks.schedule_user)
         self.public_logs = PublicLogPresenter(self, container)
         self.tickets = TicketPresenter(self, container)
         container.deposits.set_listeners(
@@ -165,6 +168,12 @@ class CasinoBot(commands.Bot):
             await self.tables.resume()
         except Exception:
             self._logger.exception("game_resume_failed")
+
+    async def on_member_join(self, member: discord.Member) -> None:
+        user = await self.container.users.get(str(member.id))
+        if user is None:
+            return
+        await self.wager_ranks.sync_member(member, user.total_wagered_usd)
 
     async def on_app_command_error(
         self, interaction: discord.Interaction, error: discord.app_commands.AppCommandError

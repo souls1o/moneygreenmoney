@@ -781,6 +781,50 @@ class JackpotJoinModal(discord.ui.Modal, title="Join jackpot"):
         )
 
 
+class WagerRankAmountModal(discord.ui.Modal, title="Wager rank amount"):
+    amount = discord.ui.TextInput(label="Lifetime wager USD", placeholder="100", max_length=16)
+
+    def __init__(
+        self,
+        container: AppContainer,
+        embeds: EmbedFactory,
+        guild_id: str,
+        role_id: str,
+        role_name: str,
+    ) -> None:
+        super().__init__(title=f"{role_name} wager"[:45])
+        self._container = container
+        self._embeds = embeds
+        self._guild_id = guild_id
+        self._role_id = role_id
+        self._errors = DiscordErrorPresenter()
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        from casino.discord_bot.presentation.config_view import build_admin_config
+        from casino.domain.wager_ranks import parse_wager_rank_usd
+
+        try:
+            config = await self._container.guild_configs.set_wager_rank(
+                self._guild_id,
+                self._role_id,
+                parse_wager_rank_usd(str(self.amount.value)),
+            )
+        except Exception as exc:
+            await interaction.response.send_message(**self._errors.panel_for(exc).send_kwargs(ephemeral=True))
+            return
+        panel = build_admin_config(
+            self._container,
+            self._embeds,
+            config,
+            section="wager_ranks",
+            guild=interaction.guild,
+        )
+        if interaction.message is not None:
+            await interaction.response.edit_message(**panel.edit_kwargs())
+            return
+        await interaction.response.send_message(**panel.send_kwargs(ephemeral=True))
+
+
 class WagerRacePrizesModal(discord.ui.Modal, title="Wager race prizes"):
     first = discord.ui.TextInput(label="1st place USD", placeholder="100", max_length=16)
     second = discord.ui.TextInput(label="2nd place USD", placeholder="50", max_length=16)

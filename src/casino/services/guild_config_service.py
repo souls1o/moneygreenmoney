@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from decimal import Decimal
+
 from casino.domain.enums import GameType, GuildConfigSlot
 from casino.domain.records import GuildConfigRecord
+from casino.domain.wager_ranks import remove_wager_rank, upsert_wager_rank
 from casino.logging.logger import get_logger
 from casino.repositories.guild_config_repository import GuildConfigRepository
 from casino.utils.clock import Clock
@@ -101,6 +104,20 @@ class GuildConfigService:
             supportCommands=support_commands,
         )
         return config
+
+    async def set_wager_rank(self, guild_id: str, role_id: str, wager_usd: Decimal) -> GuildConfigRecord:
+        config = await self.get(guild_id)
+        ranks = upsert_wager_rank(list(config.wager_ranks), role_id, wager_usd)
+        stored = await self._configs.set_wager_ranks(guild_id, ranks, self._clock.now())
+        self._logger.info("wager_rank_saved", guildId=guild_id, roleId=role_id, wagerUsd=str(wager_usd))
+        return stored
+
+    async def remove_wager_rank(self, guild_id: str, role_id: str) -> GuildConfigRecord:
+        config = await self.get(guild_id)
+        ranks = remove_wager_rank(list(config.wager_ranks), role_id)
+        stored = await self._configs.set_wager_ranks(guild_id, ranks, self._clock.now())
+        self._logger.info("wager_rank_removed", guildId=guild_id, roleId=role_id)
+        return stored
 
     async def set_wager_race_message(self, guild_id: str, message_id: str) -> GuildConfigRecord:
         config = await self._configs.set_wager_race_message(guild_id, message_id, self._clock.now())

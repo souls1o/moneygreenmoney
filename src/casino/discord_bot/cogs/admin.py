@@ -444,7 +444,7 @@ class AdminCog(commands.Cog):
             await send_panel(interaction, self._embeds.error("Use this command in a server."))
             return
         config = await self._container.guild_configs.get(str(interaction.guild_id))
-        panel = build_admin_config(self._container, self._embeds, config)
+        panel = build_admin_config(self._container, self._embeds, config, guild=interaction.guild)
         await send_panel(interaction, panel)
 
     @admin.command(name="post", description="Send casino embeds to a channel")

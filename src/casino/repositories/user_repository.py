@@ -19,6 +19,10 @@ class UserRepository(MongoRepository):
     def __init__(self, mongo, mapper: DocumentMapper) -> None:
         super().__init__(mongo, COLLECTION_USERS)
         self._mapper = mapper
+        self._stats_listener = None
+
+    def set_stats_listener(self, listener) -> None:
+        self._stats_listener = listener
 
     async def find_by_discord_id(
         self, discord_id: str, session: AsyncIOMotorClientSession | None = None
@@ -256,7 +260,11 @@ class UserRepository(MongoRepository):
         )
         if document is None:
             raise NotFoundError("User was not found.")
-        return self._mapper.user_from_document(document)
+        user = self._mapper.user_from_document(document)
+        listener = self._stats_listener
+        if listener is not None:
+            listener(user)
+        return user
 
     async def bind_referrer(
         self,

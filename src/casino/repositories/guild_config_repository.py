@@ -292,6 +292,35 @@ class GuildConfigRepository(MongoRepository):
         )
         return self._mapper.guild_config_from_document(document)
 
+    async def set_wager_ranks(
+        self,
+        guild_id: str,
+        ranks: list,
+        now: datetime,
+        session: AsyncIOMotorClientSession | None = None,
+    ) -> GuildConfigRecord:
+        document = await self.collection.find_one_and_update(
+            {"guildId": guild_id},
+            {
+                "$set": {
+                    "wagerRanks": [
+                        {
+                            "roleId": rank.role_id,
+                            "wagerUsd": MongoRepository.decimal_to_str(rank.wager_usd),
+                        }
+                        for rank in ranks
+                    ],
+                    "updatedAt": now,
+                },
+                "$inc": {"version": 1},
+                "$setOnInsert": {"guildId": guild_id},
+            },
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+            session=session,
+        )
+        return self._mapper.guild_config_from_document(document)
+
     async def set_jackpot_message(
         self,
         guild_id: str,

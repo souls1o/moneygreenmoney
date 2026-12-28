@@ -22,6 +22,7 @@ from casino.domain.enums import (
     UserRole,
     WagerRaceStatus,
 )
+from casino.domain.wager_ranks import WagerRank
 from casino.utils.money import SolAmount
 
 
@@ -654,6 +655,7 @@ class GuildConfigRecord:
     wager_race_second_usd: Decimal = Decimal("0")
     wager_race_third_usd: Decimal = Decimal("0")
     wager_race_fourth_fifth_usd: Decimal = Decimal("0")
+    wager_ranks: list[WagerRank] = field(default_factory=list)
     version: int = 0
     updated_at: datetime | None = None
 

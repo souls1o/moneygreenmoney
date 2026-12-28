@@ -37,8 +37,28 @@ from casino.domain.records import (
 )
 from casino.domain.invite import InviteJoinRecord, InviteJoinStatus, InviteLinkRecord
 from casino.domain.staff import normalize_staff_commands
+from casino.domain.wager_ranks import WagerRank, sorted_wager_ranks
 from casino.repositories.base import MongoRepository
 from casino.utils.clock import DateTimeNormalizer
+
+
+def _wager_ranks(raw: object) -> list[WagerRank]:
+    if not isinstance(raw, list):
+        return []
+    ranks: list[WagerRank] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        role_id = str(item.get("roleId") or "").strip()
+        if not role_id:
+            continue
+        ranks.append(
+            WagerRank(
+                role_id=role_id,
+                wager_usd=MongoRepository.str_to_decimal(item.get("wagerUsd")),
+            )
+        )
+    return list(sorted_wager_ranks(ranks))
 
 
 def _command_list(raw: object) -> list[str] | None:
@@ -492,6 +512,13 @@ class DocumentMapper:
             "wagerRaceSecondUsd": MongoRepository.decimal_to_str(config.wager_race_second_usd),
             "wagerRaceThirdUsd": MongoRepository.decimal_to_str(config.wager_race_third_usd),
             "wagerRaceFourthFifthUsd": MongoRepository.decimal_to_str(config.wager_race_fourth_fifth_usd),
+            "wagerRanks": [
+                {
+                    "roleId": rank.role_id,
+                    "wagerUsd": MongoRepository.decimal_to_str(rank.wager_usd),
+                }
+                for rank in sorted_wager_ranks(config.wager_ranks)
+            ],
             "version": config.version,
             "updatedAt": config.updated_at,
         }
@@ -543,6 +570,7 @@ class DocumentMapper:
             wager_race_second_usd=self._prize_usd(document.get("wagerRaceSecondUsd")),
             wager_race_third_usd=self._prize_usd(document.get("wagerRaceThirdUsd")),
             wager_race_fourth_fifth_usd=self._prize_usd(document.get("wagerRaceFourthFifthUsd")),
+            wager_ranks=_wager_ranks(document.get("wagerRanks")),
             version=int(document.get("version", 0)),
             updated_at=self._time.to_utc(document.get("updatedAt")),
         )

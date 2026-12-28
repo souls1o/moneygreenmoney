@@ -2261,7 +2261,13 @@ class EmbedFactory:
             .build()
         )
 
-    def guild_config(self, config: GuildConfigRecord, *, section: str = "overview") -> EmbedBuilder:
+    def guild_config(
+        self,
+        config: GuildConfigRecord,
+        *,
+        section: str = "overview",
+        guild: discord.Guild | None = None,
+    ) -> EmbedBuilder:
         titles = {
             "overview": "Admin config",
             "coinflip": "Admin config · Coinflip",
@@ -2272,6 +2278,7 @@ class EmbedFactory:
             "rain": "Admin config · Rain",
             "access": "Admin config · Access",
             "roles": "Admin config · Roles",
+            "wager_ranks": "Admin config · Wager ranks",
             "support": "Admin config · Support",
             "alerts": "Admin config · Alerts",
         }
@@ -2279,7 +2286,7 @@ class EmbedFactory:
         builder = self.builder(titles[selected], description=self._guild_config_description(selected)).timeout(300)
         if selected == "overview":
             return self._guild_config_overview(builder, config)
-        return self._guild_config_section(builder, config, selected)
+        return self._guild_config_section(builder, config, selected, guild=guild)
 
     def _guild_config_description(self, section: str) -> str:
         return {
@@ -2295,6 +2302,12 @@ class EmbedFactory:
             "rain": "Rains post in the rain channel. The ping role is optional.",
             "access": "Members verify in the verify channel. The investor role is required for `/invest`.",
             "roles": "Assign the Discord roles for Admin and Support, then choose which staff commands each role can use.",
+            "wager_ranks": (
+                "Pick a Discord role, then enter the lifetime wager amount that unlocks it. "
+                "Players keep only the highest rank they have reached. "
+                "Press **Sync ranks** after you finish adding roles so current players get theirs. "
+                "The bot role must sit above these ranks and have Manage Roles."
+            ),
             "support": "The support panel opens tickets in the ticket category. Staff use the support role. Closed tickets post to logs.",
             "alerts": "Provably fair posts the public seed panel. Deposit, withdrawal, and house ledger alerts stay in staff channels.",
         }[section]
@@ -2367,6 +2380,8 @@ class EmbedFactory:
                 ),
             )
             .divider()
+            .field("Wager ranks", self._wager_rank_summary(config))
+            .divider()
             .field(
                 "Support",
                 (
@@ -2387,7 +2402,14 @@ class EmbedFactory:
             .footer("Channel menus show text channels. Type to search if a channel is not in the first 25.")
         )
 
-    def _guild_config_section(self, builder: EmbedBuilder, config: GuildConfigRecord, section: str) -> EmbedBuilder:
+    def _guild_config_section(
+        self,
+        builder: EmbedBuilder,
+        config: GuildConfigRecord,
+        section: str,
+        *,
+        guild: discord.Guild | None = None,
+    ) -> EmbedBuilder:
         if section == "coinflip":
             builder.field("Lobby", self._channel(config.listing_channel_id(GameType.COINFLIP)))
             builder.field("Outcomes", self._channel(config.coinflip_outcomes_channel_id))
@@ -2424,6 +2446,8 @@ class EmbedFactory:
             builder.divider()
             builder.field("Admin commands", self._staff_command_list(config.admin_commands, default_all=True))
             builder.field("Support commands", self._staff_command_list(config.support_commands, default_all=False))
+        elif section == "wager_ranks":
+            builder.field("Ranks", self._wager_rank_lines(config, guild))
         elif section == "support":
             builder.field("Panel", self._channel(config.support_channel_id))
             builder.field("Category", self._channel(config.support_category_id))
@@ -2436,6 +2460,23 @@ class EmbedFactory:
             builder.field("Withdrawal alerts", self._channel(config.withdrawal_alerts_channel_id))
             builder.field("House ledger", self._channel(config.house_ledger_channel_id))
         return builder.footer("Pick a new value below. The panel updates in place.")
+
+    def _wager_rank_summary(self, config: GuildConfigRecord) -> str:
+        count = len(config.wager_ranks)
+        if count == 0:
+            return "None set"
+        return f"{count} rank{'s' if count != 1 else ''}"
+
+    def _wager_rank_lines(self, config: GuildConfigRecord, guild: discord.Guild | None) -> str:
+        if not config.wager_ranks:
+            return "None set. Add a role below, then enter the lifetime wager amount."
+        lines = []
+        for rank in config.wager_ranks:
+            role = guild.get_role(int(rank.role_id)) if guild is not None else None
+            name = role.mention if role is not None else self._role(rank.role_id)
+            amount = self._container.math.format_fiat_symbol(rank.wager_usd, "USD")
+            lines.append(f"{name} · `{amount}`")
+        return "\n".join(lines)
 
     def _staff_command_summary(self, config: GuildConfigRecord) -> str:
         admin = "all staff commands" if config.admin_commands is None else f"{len(config.admin_commands)} commands"

@@ -117,6 +117,7 @@ class AppContainer:
     house: HouseRepository
     fair: ProvablyFairService
     cursors: CursorRepository
+    user_repository: UserRepository
 
     async def startup(self) -> None:
         logger = get_logger("casino.app")
@@ -448,4 +449,5 @@ class ContainerFactory:
             house=house_repo,
             fair=fair,
             cursors=cursor_repo,
+            user_repository=users_repo,
         )

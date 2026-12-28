@@ -60,6 +60,14 @@ def test_admin_config_section_shows_only_that_section() -> None:
     panel.stop()
 
 
+def test_admin_config_overview_lists_wager_ranks() -> None:
+    panel = _panel()
+    text = _panel_text(panel)
+    assert "Wager ranks" in text
+    assert "None set" in text
+    panel.stop()
+
+
 def test_admin_config_roles_section_has_role_and_command_dropdowns() -> None:
     panel = _panel("roles")
     text = _panel_text(panel)

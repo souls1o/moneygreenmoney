@@ -159,7 +159,7 @@ def _help_body(embeds: EmbedFactory, category: str, *, admin: bool) -> tuple[str
                 "`/admin fix-invites <inviter> <members>` — paste everyone Discord shows as joined by that inviter. Missing verified invites are credited.\n"
                 "`/admin house` — show house treasury.\n"
                 "`/admin fund-house` — add SOL to house reserves.\n"
-                "`/admin config` — set lobby, outcomes, Admin/Support roles, staff commands, PF, and alert channels.\n"
+                "`/admin config` — set lobby, outcomes, Admin/Support roles, wager ranks, staff commands, PF, and alert channels.\n"
                 "`/admin post` — send casino embeds to a channel.\n"
                 "`/admin grant-role` — grant founder or moderator.\n"
                 "`/check_balance` — inspect a member's casino balance.\n"
