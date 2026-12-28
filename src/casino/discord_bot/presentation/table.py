@@ -26,6 +26,8 @@ from casino.errors import GameError
 from casino.logging.logger import get_logger
 from casino.utils.channel_names import GameChannelNamer
 
+COMPLETED_RESUME_WINDOW = timedelta(minutes=15)
+
 
 class GameTablePresenter:
     """Creates private table channels and mirrors game state to listing, outcomes, and PF."""
@@ -48,6 +50,7 @@ class GameTablePresenter:
         self._limbo_redealt: set[str] = set()
         self._blackjack_redealt: set[str] = set()
         self._resume_lock = asyncio.Lock()
+        self._did_completed_resume = False
 
     async def resume(self) -> None:
         async with self._resume_lock:
@@ -78,12 +81,17 @@ class GameTablePresenter:
                     await self._refresh_live_game(game)
                 except Exception:
                     self._logger.exception("game_resume_refresh_failed", gameId=game.game_id)
-            since = datetime.now(UTC) - timedelta(hours=6)
+            # Discord fires on_ready again after gateway reconnects. Redrawing hours of
+            # finished games on every reconnect saturates Discord HTTP and makes the bot
+            # look offline until the edits finish.
+            if self._did_completed_resume:
+                return
+            since = datetime.now(UTC) - COMPLETED_RESUME_WINDOW
             try:
                 recent = await self._container.games.list_completed_since(since)
             except Exception:
                 self._logger.exception("completed_resume_list_failed")
-                recent = []
+                return
             for game in recent:
                 if game.game_id in settled_ids:
                     continue
@@ -91,6 +99,7 @@ class GameTablePresenter:
                     await self._present_recovered_game(game, post_outcomes=False)
                 except Exception:
                     self._logger.exception("completed_resume_refresh_failed", gameId=game.game_id)
+            self._did_completed_resume = True
 
     async def _refund_unposted(self, game_id: str, reason: str) -> None:
         try:

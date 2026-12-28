@@ -3,7 +3,9 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal
+from types import SimpleNamespace
 
+import discord
 import pytest
 
 from casino.errors import InviteError
@@ -16,6 +18,7 @@ from casino.domain.invite import (
     match_offline_invite_joins,
     parse_discord_ids,
 )
+from casino.discord_bot.cogs.invites import INVITE_SETTLE_FETCH_LIMIT, InvitesCog
 from casino.discord_bot.presentation.embeds import EmbedFactory
 from casino.services.balance_service import BalanceService
 from casino.services.invite_service import InviteService
@@ -437,3 +440,106 @@ async def test_repair_invite_moves_unpaid_join_to_the_correct_inviter() -> None:
     assert other.valid_invites == 0
     assert other.pending_invites == 0
     assert owner.valid_invites == 1
+
+
+class _DummyResponse:
+    status = 404
+    reason = "Not Found"
+    headers: dict[str, str] = {}
+
+
+class _FakeRole:
+    def __init__(self, role_id: int) -> None:
+        self.id = role_id
+
+
+class _FakeMember:
+    def __init__(self, member_id: int, role_ids: list[int] | None = None) -> None:
+        self.id = member_id
+        self.roles = [_FakeRole(role_id) for role_id in (role_ids or [])]
+
+
+class _FakeGuild:
+    def __init__(self, *, chunked: bool) -> None:
+        self.id = 1
+        self.chunked = chunked
+        self.members_by_id: dict[int, _FakeMember] = {}
+        self.fetch_calls: list[int] = []
+        self.missing_ids: set[int] = set()
+
+    def get_member(self, member_id: int) -> _FakeMember | None:
+        return self.members_by_id.get(member_id)
+
+    async def fetch_member(self, member_id: int) -> _FakeMember:
+        self.fetch_calls.append(member_id)
+        if member_id in self.missing_ids or member_id not in self.members_by_id:
+            raise discord.NotFound(_DummyResponse(), "Unknown Member")
+        return self.members_by_id[member_id]
+
+    async def chunk(self) -> list[_FakeMember]:
+        self.chunked = True
+        return list(self.members_by_id.values())
+
+
+class _InviteSettleHarness:
+    def __init__(self, pending_ids: list[str]) -> None:
+        self.pending_ids = pending_ids
+        self.verified: list[str] = []
+        self.guild_configs = SimpleNamespace(get=self._config)
+        self.invites = SimpleNamespace(
+            pending_joins=self._pending_joins,
+            on_verified=self._on_verified,
+        )
+
+    async def _config(self, guild_id: str) -> SimpleNamespace:
+        return SimpleNamespace(member_role_id="99")
+
+    async def _pending_joins(self, guild_id: str) -> list[SimpleNamespace]:
+        return [SimpleNamespace(invitee_id=invitee_id, is_paid=lambda: False) for invitee_id in self.pending_ids]
+
+    async def _on_verified(self, guild_id: str, invitee_id: str) -> SimpleNamespace:
+        self.verified.append(invitee_id)
+        return SimpleNamespace(is_paid=lambda: True)
+
+
+def _invite_cog(harness: _InviteSettleHarness) -> InvitesCog:
+    return InvitesCog(SimpleNamespace(), harness)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_invite_settle_does_not_fetch_members_when_guild_is_chunked() -> None:
+    pending = [str(index) for index in range(1, 21)]
+    harness = _InviteSettleHarness(pending)
+    cog = _invite_cog(harness)
+    guild = _FakeGuild(chunked=True)
+    guild.members_by_id[1] = _FakeMember(1, [99])
+    guild.missing_ids.update(range(2, 21))
+
+    await cog._settle_verified(guild)  # type: ignore[arg-type]
+
+    assert guild.fetch_calls == []
+    assert harness.verified == ["1"]
+
+
+@pytest.mark.asyncio
+async def test_invite_settle_caps_fetches_and_skips_known_missing_members() -> None:
+    pending = [str(index) for index in range(1, 21)]
+    harness = _InviteSettleHarness(pending)
+    cog = _invite_cog(harness)
+    guild = _FakeGuild(chunked=False)
+    guild.missing_ids.update(range(1, 21))
+
+    async def fail_chunk() -> list[_FakeMember]:
+        raise RuntimeError("chunk failed")
+
+    guild.chunk = fail_chunk  # type: ignore[method-assign]
+
+    await cog._settle_verified(guild)  # type: ignore[arg-type]
+    first_fetches = list(guild.fetch_calls)
+    await cog._settle_verified(guild)  # type: ignore[arg-type]
+
+    assert first_fetches == list(range(1, INVITE_SETTLE_FETCH_LIMIT + 1))
+    assert guild.fetch_calls == first_fetches + list(
+        range(INVITE_SETTLE_FETCH_LIMIT + 1, INVITE_SETTLE_FETCH_LIMIT * 2 + 1)
+    )
+    assert harness.verified == []

@@ -19,7 +19,9 @@ SNAPSHOT_OVERLAP = timedelta(minutes=2)
 INVITE_USE_RETRIES = 4
 INVITE_USE_RETRY_SECONDS = 0.6
 INVITE_SETTLE_SECONDS = 20
+INVITE_SETTLE_FETCH_LIMIT = 8
 DELETED_INVITE_TTL = timedelta(seconds=20)
+MISSING_MEMBER_TTL = timedelta(minutes=15)
 
 
 class InvitesCog(commands.Cog):
@@ -36,6 +38,7 @@ class InvitesCog(commands.Cog):
         self._ready: set[int] = set()
         self._queued_joins: dict[int, list[discord.Member]] = {}
         self._pending_invitees: dict[int, set[str]] = {}
+        self._missing_members: dict[int, dict[int, datetime]] = {}
         self._settle_task: asyncio.Task[None] | None = None
 
     async def cog_load(self) -> None:
@@ -128,6 +131,7 @@ class InvitesCog(commands.Cog):
         if member.bot:
             return
         guild = member.guild
+        self._forget_missing_member(guild.id, member.id)
         async with self._guild_lock(guild.id):
             if guild.id not in self._ready:
                 queued = self._queued_joins.setdefault(guild.id, [])
@@ -167,6 +171,7 @@ class InvitesCog(commands.Cog):
             if stored is not None:
                 await self._backfill_offline_joins(guild, stored, extra_members=queued)
             await self._persist_snapshot(guild)
+            await self._ensure_member_cache(guild)
             await self._settle_verified(guild)
             await self._container.invites.retry_unpaid(str(guild.id))
             await self._refresh_pending_cache(guild)
@@ -284,11 +289,7 @@ class InvitesCog(commands.Cog):
     async def _recent_members(
         self, guild: discord.Guild, saved_at: datetime | None
     ) -> list[discord.Member]:
-        if not guild.chunked:
-            try:
-                await guild.chunk()
-            except Exception:
-                self._logger.exception("invite_member_chunk_failed", guildId=str(guild.id))
+        await self._ensure_member_cache(guild)
         cutoff = None if saved_at is None else saved_at - SNAPSHOT_OVERLAP
         found: list[discord.Member] = []
         for member in guild.members:
@@ -451,6 +452,14 @@ class InvitesCog(commands.Cog):
             return False
         return await self._has_member_role(member)
 
+    async def _ensure_member_cache(self, guild: discord.Guild) -> None:
+        if guild.chunked:
+            return
+        try:
+            await guild.chunk()
+        except Exception:
+            self._logger.exception("invite_member_chunk_failed", guildId=str(guild.id))
+
     async def _resolve_member(
         self,
         guild: discord.Guild,
@@ -459,12 +468,20 @@ class InvitesCog(commands.Cog):
         fetch: bool = True,
     ) -> discord.Member | None:
         cached = guild.get_member(member_id)
-        if cached is not None or not fetch:
+        if cached is not None:
+            self._forget_missing_member(guild.id, member_id)
             return cached
-        try:
-            return await guild.fetch_member(member_id)
-        except (discord.NotFound, discord.HTTPException):
+        if not fetch or self._is_missing_member(guild.id, member_id):
             return None
+        try:
+            member = await guild.fetch_member(member_id)
+        except discord.NotFound:
+            self._remember_missing_member(guild.id, member_id)
+            return None
+        except discord.HTTPException:
+            return None
+        self._forget_missing_member(guild.id, member_id)
+        return member
 
     async def _settle_inviter(self, guild: discord.Guild, inviter_id: str) -> None:
         config = await self._container.guild_configs.get(str(guild.id))
@@ -495,9 +512,20 @@ class InvitesCog(commands.Cog):
         config = await self._container.guild_configs.get(str(guild.id))
         if not config.member_role_id:
             return
+        await self._ensure_member_cache(guild)
         role_id = int(config.member_role_id)
+        fetch_budget = 0 if guild.chunked else INVITE_SETTLE_FETCH_LIMIT
         for join in await self._container.invites.pending_joins(str(guild.id)):
-            member = await self._resolve_member(guild, int(join.invitee_id))
+            member_id = int(join.invitee_id)
+            fetch = False
+            if (
+                guild.get_member(member_id) is None
+                and fetch_budget > 0
+                and not self._is_missing_member(guild.id, member_id)
+            ):
+                fetch = True
+                fetch_budget -= 1
+            member = await self._resolve_member(guild, member_id, fetch=fetch)
             if member is None:
                 continue
             if any(role.id == role_id for role in member.roles):
@@ -530,6 +558,26 @@ class InvitesCog(commands.Cog):
         join = await self._container.invites.on_verified(str(member.guild.id), str(member.id))
         if join is not None and join.is_paid():
             self._pending_invitees.setdefault(member.guild.id, set()).discard(str(member.id))
+
+    def _remember_missing_member(self, guild_id: int, member_id: int) -> None:
+        self._missing_members.setdefault(guild_id, {})[member_id] = datetime.now(UTC)
+
+    def _forget_missing_member(self, guild_id: int, member_id: int) -> None:
+        missing = self._missing_members.get(guild_id)
+        if missing is not None:
+            missing.pop(member_id, None)
+
+    def _is_missing_member(self, guild_id: int, member_id: int) -> bool:
+        missing = self._missing_members.get(guild_id)
+        if not missing:
+            return False
+        seen_at = missing.get(member_id)
+        if seen_at is None:
+            return False
+        if datetime.now(UTC) - seen_at > MISSING_MEMBER_TTL:
+            missing.pop(member_id, None)
+            return False
+        return True
 
     def _guild_lock(self, guild_id: int) -> asyncio.Lock:
         lock = self._locks.get(guild_id)
