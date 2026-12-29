@@ -148,6 +148,12 @@ class CasinoBot(commands.Bot):
     async def on_presence_update(self, before: discord.Member, after: discord.Member) -> None:
         self.remember_presence_texts(after)
 
+    async def on_disconnect(self) -> None:
+        self._logger.warning("discord_disconnected")
+
+    async def on_resumed(self) -> None:
+        self._logger.info("discord_resumed")
+
     async def on_ready(self) -> None:
         self._logger.info("discord_ready", user=str(self.user), userId=str(self.user.id) if self.user else None)
         try:
@@ -175,7 +181,7 @@ class CasinoBot(commands.Bot):
         user = await self.container.users.get(str(member.id))
         if user is None:
             return
-        await self.wager_ranks.sync_member(member, user.total_wagered_usd)
+        await self.wager_ranks.sync_member(member, user)
 
     async def on_app_command_error(
         self, interaction: discord.Interaction, error: discord.app_commands.AppCommandError

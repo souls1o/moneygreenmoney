@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -322,8 +324,23 @@ class HouseStatsService:
         self._wager_races = wager_race_repository
         self._invites = invite_repository
         self._logger = get_logger("casino.house_stats")
+        self._snapshot_lock = asyncio.Lock()
+        self._cached_report: HouseStatsReport | None = None
+        self._cached_at = 0.0
+        self._cache_ttl_seconds = 15.0
+        self._rpc_timeout_seconds = 8.0
 
     async def snapshot(self) -> HouseStatsReport:
+        async with self._snapshot_lock:
+            now = time.monotonic()
+            if self._cached_report is not None and now - self._cached_at < self._cache_ttl_seconds:
+                return self._cached_report
+            report = await self._load_snapshot()
+            self._cached_report = report
+            self._cached_at = time.monotonic()
+            return report
+
+    async def _load_snapshot(self) -> HouseStatsReport:
         treasury = await self._house.get()
         games = await self._games.list_completed_since(treasury.stats_reset_at)
         jackpots: list[JackpotRecord] = []
@@ -349,13 +366,18 @@ class HouseStatsService:
             invite_payouts = await self._transactions.list_invite_payouts_since(treasury.stats_reset_at)
             rank_rewards = await self._transactions.list_wager_rank_payouts_since(treasury.stats_reset_at)
         quote = await self._prices.get_quote(allow_stale=True)
-        return self._calculator.report(
+        open_tables = await self._games.count_open()
+        super_wallet_lamports = await self._super_wallet_balance()
+        now = self._clock.now()
+        sol_price_usd = quote.sol_price("USD")
+        return await asyncio.to_thread(
+            self._calculator.report,
             games=games,
-            open_tables=await self._games.count_open(),
+            open_tables=open_tables,
             treasury=treasury,
-            sol_price_usd=quote.sol_price("USD"),
-            now=self._clock.now(),
-            super_wallet_lamports=await self._super_wallet_balance(),
+            sol_price_usd=sol_price_usd,
+            now=now,
+            super_wallet_lamports=super_wallet_lamports,
             jackpots=jackpots,
             baccarats=baccarats,
             transactions=transactions,
@@ -370,7 +392,10 @@ class HouseStatsService:
         if self._rpc is None or not self._rpc.super_address:
             return 0
         try:
-            return await self._rpc.get_balance(self._rpc.super_address)
+            return await asyncio.wait_for(
+                self._rpc.get_balance(self._rpc.super_address),
+                timeout=self._rpc_timeout_seconds,
+            )
         except Exception:
             self._logger.exception("super_wallet_balance_failed")
             return 0

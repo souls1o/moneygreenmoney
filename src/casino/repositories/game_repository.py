@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from typing import Any
 
@@ -178,7 +179,12 @@ class GameRepository(MongoRepository):
         if since is not None:
             query["resolvedAt"] = {"$gte": since}
         cursor = self.collection.find(query).sort("resolvedAt", -1)
-        return [self._mapper.game_from_document(doc) async for doc in cursor]
+        games: list[GameRecord] = []
+        async for doc in cursor:
+            games.append(self._mapper.game_from_document(doc))
+            if len(games) % 250 == 0:
+                await asyncio.sleep(0)
+        return games
 
     async def replace(self, game: GameRecord, session: AsyncIOMotorClientSession | None = None) -> bool:
         result = await self.collection.replace_one(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 
 from motor.motor_asyncio import AsyncIOMotorClientSession
@@ -166,4 +167,9 @@ class InviteRepository(MongoRepository):
         if since is not None:
             query["paidAt"] = {"$gte": since}
         cursor = self.joins.find(query, session=session)
-        return [self._mapper.invite_join_from_document(document) async for document in cursor]
+        joins: list[InviteJoinRecord] = []
+        async for document in cursor:
+            joins.append(self._mapper.invite_join_from_document(document))
+            if len(joins) % 250 == 0:
+                await asyncio.sleep(0)
+        return joins

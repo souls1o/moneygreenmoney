@@ -7,7 +7,7 @@ import discord
 
 from casino.container import AppContainer
 from casino.domain.records import UserRecord
-from casino.domain.wager_ranks import wager_rank_for, wager_rank_role_ids
+from casino.domain.wager_ranks import earned_wager_ranks, wager_rank_for, wager_rank_role_ids
 from casino.logging.logger import get_logger
 
 
@@ -37,18 +37,23 @@ class WagerRankPresenter:
                 member = await guild.fetch_member(int(user.discord_id))
             except (discord.NotFound, discord.HTTPException):
                 return
-        await self.sync_member(member, user.total_wagered_usd)
+        await self.sync_member(member, user)
 
-    async def sync_member(self, member: discord.Member, total_wagered_usd: Decimal) -> None:
+    async def sync_member(self, member: discord.Member, user: UserRecord | Decimal) -> None:
         if member.bot:
             return
+        if isinstance(user, Decimal):
+            loaded = await self._container.users.get(str(member.id))
+            if loaded is None:
+                return
+            user = loaded
         lock = self._locks.setdefault(str(member.id), asyncio.Lock())
         async with lock:
             config = await self._container.guild_configs.get(str(member.guild.id))
             ranks = list(config.wager_ranks)
             if not ranks:
                 return
-            earned = wager_rank_for(ranks, total_wagered_usd)
+            earned = wager_rank_for(ranks, user.total_wagered_usd)
             tracked = wager_rank_role_ids(ranks)
             current_ids = {str(role.id) for role in member.roles}
             to_remove = [
@@ -70,11 +75,18 @@ class WagerRankPresenter:
                     guildId=str(member.guild.id),
                     userId=str(member.id),
                 )
+            unpaid = [
+                rank
+                for rank in earned_wager_ranks(ranks, user.total_wagered_usd)
+                if rank.role_id not in set(user.paid_wager_rank_ids)
+            ]
+            if not unpaid:
+                return
             try:
                 await self._container.rank_rewards.pay_earned(
                     str(member.guild.id),
                     str(member.id),
-                    total_wagered_usd,
+                    user.total_wagered_usd,
                 )
             except Exception:
                 self._logger.exception(
@@ -110,14 +122,16 @@ class WagerRankPresenter:
             except discord.HTTPException:
                 self._logger.exception("wager_rank_member_fetch_failed", guildId=str(guild.id))
                 members = list(guild.members)
-        for member in members:
+        for index, member in enumerate(members, start=1):
             if member.bot:
                 continue
             user = await self._container.users.get(str(member.id))
             if user is None:
                 continue
-            await self.sync_member(member, user.total_wagered_usd)
+            await self.sync_member(member, user)
             synced += 1
+            if index % 25 == 0:
+                await asyncio.sleep(0)
         return synced
 
     def _guild(self) -> discord.Guild | None:

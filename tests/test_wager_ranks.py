@@ -1,8 +1,11 @@
 from decimal import Decimal
 
+import pytest
+
+from casino.db.unit_of_work import discard_after_commit, enqueue_after_commit, flush_after_commit
 from casino.discord_bot.presentation.config_view import CONFIG_SECTIONS, build_admin_config
 from casino.discord_bot.presentation.embeds import EmbedFactory
-from casino.domain.records import GuildConfigRecord
+from casino.domain.records import GuildConfigRecord, UserRecord
 from casino.domain.wager_ranks import (
     WagerRank,
     parse_wager_rank_usd,
@@ -12,6 +15,7 @@ from casino.domain.wager_ranks import (
     wager_rank_reward_rate,
     wager_rank_reward_usd,
 )
+from casino.services.wager_rank_reward_service import WagerRankRewardService
 from casino.errors import ValidationError
 from casino.repositories.mappers import DocumentMapper
 from casino.utils.money import MathService
@@ -153,3 +157,54 @@ def test_rank_panel_lists_requirement_and_reward() -> None:
     assert "Reached" in text
     assert "Locked" in text
     panel.stop()
+
+
+def test_after_commit_callbacks_wait_for_commit() -> None:
+    session = type("Session", (), {})()
+    seen: list[str] = []
+    enqueue_after_commit(session, lambda: seen.append("paid"))
+    assert seen == []
+    flush_after_commit(session)
+    assert seen == ["paid"]
+    enqueue_after_commit(session, lambda: seen.append("aborted"))
+    discard_after_commit(session)
+    flush_after_commit(session)
+    assert seen == ["paid"]
+
+
+@pytest.mark.asyncio
+async def test_pay_earned_skips_ranks_already_paid() -> None:
+    claims: list[str] = []
+
+    class Users:
+        async def get(self, discord_id: str) -> UserRecord:
+            return UserRecord(discord_id=discord_id, paid_wager_rank_ids=["11", "12"])
+
+        async def get_or_create(self, discord_id: str) -> UserRecord:
+            raise AssertionError("already paid ranks should not start a payout")
+
+    class Configs:
+        async def get(self, guild_id: str) -> GuildConfigRecord:
+            return GuildConfigRecord(
+                guild_id=guild_id,
+                wager_ranks=[WagerRank("11", Decimal("50")), WagerRank("12", Decimal("100"))],
+            )
+
+    class Repo:
+        async def claim_wager_rank_reward(self, *args, **kwargs):
+            claims.append("claim")
+            return None
+
+    service = WagerRankRewardService(
+        Users(),  # type: ignore[arg-type]
+        Repo(),  # type: ignore[arg-type]
+        Configs(),  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        MathService(300),
+        None,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+    )
+    paid = await service.pay_earned("1", "99", Decimal("150"))
+    assert paid == []
+    assert claims == []

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 
 from motor.motor_asyncio import AsyncIOMotorClientSession
@@ -76,7 +77,7 @@ class TransactionRepository(MongoRepository):
         if since is not None:
             query["createdAt"] = {"$gte": since}
         documents = await self.collection.find(query).to_list(None)
-        return [self._mapper.transaction_from_document(document) for document in documents]
+        return await self._map_transactions(documents)
 
     async def list_affiliate_payouts_since(self, since: datetime | None = None) -> list[TransactionRecord]:
         return await self._list_player_payouts_since(TransactionType.AFFILIATE, since)
@@ -98,7 +99,15 @@ class TransactionRepository(MongoRepository):
         if since is not None:
             query["createdAt"] = {"$gte": since}
         documents = await self.collection.find(query).to_list(None)
-        return [self._mapper.transaction_from_document(document) for document in documents]
+        return await self._map_transactions(documents)
+
+    async def _map_transactions(self, documents: list[dict]) -> list[TransactionRecord]:
+        mapped: list[TransactionRecord] = []
+        for index, document in enumerate(documents, start=1):
+            mapped.append(self._mapper.transaction_from_document(document))
+            if index % 250 == 0:
+                await asyncio.sleep(0)
+        return mapped
 
     async def attach_signature(
         self,

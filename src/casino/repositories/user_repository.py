@@ -7,6 +7,7 @@ from motor.motor_asyncio import AsyncIOMotorClientSession
 from pymongo import ReturnDocument
 
 from casino.db.mongo import COLLECTION_USERS
+from casino.db.unit_of_work import enqueue_after_commit
 from casino.domain.enums import UserRole
 from casino.domain.records import UserRecord
 from casino.errors import InsufficientBalanceError, NotFoundError
@@ -263,7 +264,7 @@ class UserRepository(MongoRepository):
         user = self._mapper.user_from_document(document)
         listener = self._stats_listener
         if listener is not None:
-            listener(user)
+            enqueue_after_commit(session, lambda current=user: listener(current))
         return user
 
     async def claim_wager_rank_reward(

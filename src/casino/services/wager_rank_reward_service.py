@@ -42,10 +42,15 @@ class WagerRankRewardService:
 
     async def pay_earned(self, guild_id: str, discord_id: str, total_wagered_usd: Decimal) -> list[WagerRank]:
         config = await self._guild_configs.get(guild_id)
+        user = await self._users.get(discord_id)
+        already_paid = set(user.paid_wager_rank_ids) if user is not None else set()
         paid: list[WagerRank] = []
         for rank in earned_wager_ranks(config.wager_ranks, total_wagered_usd):
+            if rank.role_id in already_paid:
+                continue
             if await self._pay_rank(discord_id, rank):
                 paid.append(rank)
+                already_paid.add(rank.role_id)
         return paid
 
     async def _pay_rank(self, discord_id: str, rank: WagerRank) -> bool:

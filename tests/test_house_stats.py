@@ -433,6 +433,28 @@ async def test_house_stats_service_reads_treasury_and_games() -> None:
     assert all_time.label == "All time"
     assert all_time.games_completed == 1
     assert all_time.volume_usd == Decimal("20")
+    cached = await service.snapshot()
+    assert cached is report
+
+
+@pytest.mark.asyncio
+async def test_house_stats_super_wallet_timeout_returns_zero() -> None:
+    clock = FrozenClock(datetime(2026, 9, 7, 12, 0, tzinfo=UTC))
+    games = MemoryGameRepository()
+    house = MemoryHouseRepository()
+
+    class SlowRpc:
+        super_address = "Super11111111111111111111111111111111112"
+
+        async def get_balance(self, address: str) -> int:
+            await __import__("asyncio").sleep(30)
+            return 1
+
+    service = HouseStatsService(games, house, StubPriceService(Decimal("100")), clock, SlowRpc())  # type: ignore[arg-type]
+    service._cache_ttl_seconds = 0
+    service._rpc_timeout_seconds = 0.05
+    report = await service.snapshot()
+    assert report.super_wallet_lamports == 0
 
 
 def test_house_winner_share_is_the_full_pot_half() -> None:
